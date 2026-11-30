@@ -37,6 +37,7 @@ public final class HungerGamesPlugin extends JavaPlugin {
     private GameManager gameManager;
     private MatchHistoryManager matchHistoryManager;
     private GuiManager guiManager;
+    private ru.doksi.hungergames.game.RollbackManager rollbackManager;
     private final Map<UUID, String> selectedArena = new ConcurrentHashMap<>();
 
     public static HungerGamesPlugin getInstance() { return instance; }
@@ -58,6 +59,7 @@ public final class HungerGamesPlugin extends JavaPlugin {
         chestManager = new ChestManager(this);
         inputManager = new InputManager(this);
         matchHistoryManager = new MatchHistoryManager(this);
+        rollbackManager = new ru.doksi.hungergames.game.RollbackManager(this);
         gameManager = new GameManager(this);
         guiManager = new GuiManager(this);
 
@@ -78,6 +80,15 @@ public final class HungerGamesPlugin extends JavaPlugin {
             hg.setTabCompleter(command);
         }
 
+        // Мут голоса наблюдателей: интеграция с simple-voice-chat подключается только если он установлен.
+        if (Bukkit.getPluginManager().getPlugin("voicechat") != null) {
+            try {
+                if (new ru.doksi.hungergames.util.VoicechatHook(this).register()) getLogger().info("simple-voice-chat найден: голос наблюдателей отключается.");
+            } catch (Throwable t) {
+                getLogger().warning("Не удалось подключиться к simple-voice-chat, мут голоса наблюдателей не работает: " + t);
+            }
+        }
+
         gameManager.startTicker();
         // Игроки уже в сети только после перезагрузки плагина: возвращаем вещи тем, кому не успели.
         for (Player player : Bukkit.getOnlinePlayers()) gameManager.handlePlayerJoin(player);
@@ -96,6 +107,13 @@ public final class HungerGamesPlugin extends JavaPlugin {
             arena.setContainersDirty(false);
             changed = true;
         }
+        // Сервер остановили во время матча: арену откатываем при запуске (только если игры на ней сейчас нет).
+        for (ru.doksi.hungergames.arena.Arena arena : arenaManager.all()) {
+            if (arena.rollbackSince() > 0 && arena.worldUid() != null && Bukkit.getWorld(arena.worldUid()) != null
+                    && arena.state() == ru.doksi.hungergames.arena.ArenaState.WAITING && !gameManager.hasSession(arena)) {
+                rollbackManager.rollbackArena(arena);
+            }
+        }
         if (changed) arenaManager.save();
     }
 
@@ -111,7 +129,9 @@ public final class HungerGamesPlugin extends JavaPlugin {
 
     public void reloadPluginData() {
         for (ru.doksi.hungergames.arena.Arena arena : arenaManager.all()) {
-            if (arena.state() != ru.doksi.hungergames.arena.ArenaState.WAITING) gameManager.stop(arena, false);
+            // Записанные на сбор игроки тоже возвращаются: их вещи уже сохранены и инвентарь очищен.
+            if (arena.state() != ru.doksi.hungergames.arena.ArenaState.WAITING || !arena.participants().isEmpty()
+                    || gameManager.hasSession(arena)) gameManager.stop(arena, false);
         }
         reloadConfig();
         reloadMessages();
@@ -178,6 +198,7 @@ public final class HungerGamesPlugin extends JavaPlugin {
     public GameManager getGameManager() { return gameManager; }
     public MatchHistoryManager getMatchHistoryManager() { return matchHistoryManager; }
     public GuiManager getGuiManager() { return guiManager; }
+    public ru.doksi.hungergames.game.RollbackManager getRollbackManager() { return rollbackManager; }
 
     public String getSelectedArena(UUID uuid) {
         return selectedArena.get(uuid);
@@ -206,6 +227,42 @@ public final class HungerGamesPlugin extends JavaPlugin {
         return item;
     }
 
+
+    public ItemStack getFinalSelectionWand() {
+        Material material = Material.matchMaterial(getConfig().getString("final-selection-wand.material", "GOLDEN_PICKAXE"));
+        if (material == null || !material.name().endsWith("_PICKAXE")) material = Material.GOLDEN_PICKAXE;
+        ItemStack item = new ItemStack(material);
+        ItemMeta meta = item.getItemMeta();
+        if (meta != null) {
+            meta.setDisplayName(color(getConfig().getString("final-selection-wand.name", "&6Кирка границ финальной битвы")));
+            java.util.List<String> lore = getConfig().contains("final-selection-wand.lore")
+                    ? getConfig().getStringList("final-selection-wand.lore")
+                    : java.util.List.of("&7ЛКМ по блоку: точка 1 области финала", "&7ПКМ по блоку: точка 2 области финала",
+                            "&eЕсли точка уже есть: нужен второй такой же клик", "&7Shift+клик: удаление тоже подтверждается");
+            meta.setLore(lore.stream().map(HungerGamesPlugin::color).toList());
+            meta.getPersistentDataContainer().set(new NamespacedKey(this, "hg_final_wand"), PersistentDataType.BYTE, (byte) 1);
+            item.setItemMeta(meta);
+        }
+        return item;
+    }
+
+    /** Маркер для расстановки точек игроков финальной битвы: ЛКМ по блоку — добавить, ПКМ рядом — убрать. */
+    public ItemStack getFinalSpawnWand() {
+        Material material = Material.matchMaterial(getConfig().getString("final-spawn-wand.material", "AMETHYST_SHARD"));
+        if (material == null) material = Material.AMETHYST_SHARD;
+        ItemStack item = new ItemStack(material);
+        ItemMeta meta = item.getItemMeta();
+        if (meta != null) {
+            meta.setDisplayName(color(getConfig().getString("final-spawn-wand.name", "&dМаркер точек финальной битвы")));
+            java.util.List<String> lore = getConfig().contains("final-spawn-wand.lore")
+                    ? getConfig().getStringList("final-spawn-wand.lore")
+                    : java.util.List.of("&7ЛКМ по блоку: добавить точку игрока финала", "&7ПКМ рядом с точкой: убрать ближайшую");
+            meta.setLore(lore.stream().map(HungerGamesPlugin::color).toList());
+            meta.getPersistentDataContainer().set(new NamespacedKey(this, "hg_final_spawn_wand"), PersistentDataType.BYTE, (byte) 1);
+            item.setItemMeta(meta);
+        }
+        return item;
+    }
 
     public ItemStack getSpawnWand() {
         Material material = Material.matchMaterial(getConfig().getString("spawn-wand.material", "BLAZE_ROD"));

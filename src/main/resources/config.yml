@@ -33,6 +33,23 @@ match-commands:
     - m
     - r
     - reply
+  # Эти команды запрещены всем записанным участникам, включая сотрудников (смена размера).
+  # Размер игрока дополнительно сбрасывается на 1 каждую секунду и возвращается после игры.
+  always-blocked:
+    - scale
+    - pscale
+    - playerscale
+    - size
+    - attribute
+
+final-selection-wand:
+  material: GOLDEN_PICKAXE
+  name: "&6Кирка границ финальной битвы"
+  lore:
+    - "&7ЛКМ по блоку: точка 1 области финала"
+    - "&7ПКМ по блоку: точка 2 области финала"
+    - "&eЕсли точка уже есть: нужен второй такой же клик"
+    - "&7Shift+клик: удаление тоже подтверждается"
 
 selection-wand:
   material: IRON_PICKAXE
@@ -84,5 +101,38 @@ default-arena:
   countdown-seconds: 5
   lobby-teleport-on-join: true
   max-players-by-spawns: false
+  final-battle-enabled: true
+  final-battle-players: 2
+  final-battle-countdown-seconds: 10
 history:
   max-matches-per-arena: 20
+
+loot:
+  # Броня, инструменты и оружие из контейнеров получают случайную прочность от 1% до 100%.
+  random-durability: true
+  # Типы блоков, которые «Назначить все контейнеры» пропускает, например [DISPENSER, HOPPER]. По умолчанию берутся все.
+  bulk-exclude: []
+
+coreprotect:
+  # После игры арена откатывается через CoreProtect (изменения участников с начала матча).
+  enabled: true
+  # false — откатывается всё в области с начала матча (игроки, TNT, кристаллы, якоря, кровати, губки и т. д.).
+  # true — только изменения участников и extra-users.
+  only-participants: false
+  delay-seconds: 5
+  extra-radius: 2
+  # Источники, не являющиеся игроками, но ломающие арену.
+  extra-users:
+    - "#tnt"
+    - "#creeper"
+    - "#explosion"
+    - "#fire"
+    - "#water"
+    - "#lava"
+
+final-spawn-wand:
+  material: AMETHYST_SHARD
+  name: "&dМаркер точек финальной битвы"
+  lore:
+    - "&7ЛКМ по блоку: добавить точку игрока финала"
+    - "&7ПКМ рядом с точкой: убрать ближайшую"

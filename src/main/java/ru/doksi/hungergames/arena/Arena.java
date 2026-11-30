@@ -37,6 +37,11 @@ public final class Arena {
         public volatile int countdownSeconds;
         public volatile boolean lobbyTeleportOnJoin;
         public volatile boolean maxPlayersBySpawns;
+        public volatile boolean finalBattleEnabled = true;
+        /** Финальная битва начинается, когда живых игроков не больше этого числа (минимум 2). */
+        public volatile int finalBattlePlayers = 2;
+        /** Отсчёт до переноса в финал, сек. */
+        public volatile int finalBattleCountdownSeconds = 10;
     }
 
     private final String id;
@@ -66,6 +71,18 @@ public final class Arena {
     private volatile long borderChangeStartedAtMillis;
     // В контейнерах арены может лежать лут незавершённого матча (сервер остановлен во время игры).
     private volatile boolean containersDirty;
+    // Финальная битва: отдельная область на арене, в которую переносят последних двух игроков.
+    private volatile Location finalPos1;
+    private volatile Location finalPos2;
+    private final List<Location> finalSpawns = new CopyOnWriteArrayList<>();
+    private volatile boolean finalBattle;
+    private volatile long finalGraceUntil;
+    private volatile long finalCountdownStart;
+    // Откат арены через CoreProtect: когда начался матч и чьи изменения откатывать (хранится в arenas.yml).
+    private volatile long rollbackSince;
+    private final Set<String> rollbackUsers = ConcurrentHashMap.newKeySet();
+    // Типы лута, которые сотрудник отключил для этой арены (по умолчанию включены все).
+    private final Set<String> disabledLootTypes = ConcurrentHashMap.newKeySet();
 
     public Arena(String id, String worldName, UUID worldUid) {
         this.id = id;
@@ -95,6 +112,9 @@ public final class Arena {
         settings.countdownSeconds = config.getInt(p + "countdown-seconds", 5);
         settings.lobbyTeleportOnJoin = config.getBoolean(p + "lobby-teleport-on-join", true);
         settings.maxPlayersBySpawns = config.getBoolean(p + "max-players-by-spawns", false);
+        settings.finalBattleEnabled = config.getBoolean(p + "final-battle-enabled", true);
+        settings.finalBattlePlayers = Math.max(2, config.getInt(p + "final-battle-players", 2));
+        settings.finalBattleCountdownSeconds = Math.max(0, config.getInt(p + "final-battle-countdown-seconds", 10));
     }
 
     public String id() { return id; }
@@ -161,6 +181,9 @@ public final class Arena {
         BorderMode mode = parseBorderMode(value);
         return mode == BorderMode.CHANGING ? fallback : mode;
     }
+    /** Минимум участников для запуска сотрудником: меньше двух игра не имеет смысла, остальное решает сотрудник. */
+    public static final int MIN_PLAYERS_TO_START = 2;
+    public int startMinPlayers() { return MIN_PLAYERS_TO_START; }
     public int minPlayers() {
         // When the maximum is tied to spawn count, a configured minimum
         // larger than the available spawn slots must not make the arena
@@ -226,6 +249,9 @@ public final class Arena {
         collecting = false;
         lastRefillAt = 0;
         borderChangeStartedAtMillis = 0;
+        finalBattle = false;
+        finalGraceUntil = 0;
+        finalCountdownStart = 0;
     }
     public void prepareShrink() {
         Location pos1 = this.pos1, pos2 = this.pos2;
@@ -239,13 +265,21 @@ public final class Arena {
     public void setCurrentShrinkStage(int stage) { currentShrinkStage = stage; }
     public double centerX() { Location pos1 = this.pos1, pos2 = this.pos2; return pos1 == null || pos2 == null ? 0.0 : (pos1.getX() + pos2.getX()) / 2.0; }
     public double centerZ() { Location pos1 = this.pos1, pos2 = this.pos2; return pos1 == null || pos2 == null ? 0.0 : (pos1.getZ() + pos2.getZ()) / 2.0; }
-    public double shrinkCenterX() { Location lobby = this.lobby; return lobby == null ? centerX() : lobby.getX(); }
-    public double shrinkCenterZ() { Location lobby = this.lobby; return lobby == null ? centerZ() : lobby.getZ(); }
+    public double shrinkCenterX() {
+        if (finalBattleRegionActive()) return finalCenterX();
+        Location lobby = this.lobby; return lobby == null ? centerX() : lobby.getX();
+    }
+    public double shrinkCenterZ() {
+        if (finalBattleRegionActive()) return finalCenterZ();
+        Location lobby = this.lobby; return lobby == null ? centerZ() : lobby.getZ();
+    }
     public double currentHalfX() {
+        if (finalBattleRegionActive()) return finalHalfX();
         if (state != ArenaState.GAME || settings.shrinkStages <= 0) return shrinkStartHalfX;
         return currentHalfXAtProgress(Math.min(1.0, progressOfShrink()));
     }
     public double currentHalfZ() {
+        if (finalBattleRegionActive()) return finalHalfZ();
         if (state != ArenaState.GAME || settings.shrinkStages <= 0) return shrinkStartHalfZ;
         return currentHalfZAtProgress(Math.min(1.0, progressOfShrink()));
     }
@@ -257,6 +291,8 @@ public final class Arena {
         return Math.min(1.0, afterDelay / (double) total);
     }
     public boolean shrinkActive() {
+        // Во время финальной битвы границей служит область финала: она не сужается.
+        if (finalBattleRegionActive()) return state == ArenaState.GAME;
         // Once shrinking starts, the final boundary remains active for the entire GAME state.
         // Reaching the last N/N stage never disables or removes the current border.
         return state == ArenaState.GAME && phaseElapsedSeconds() >= settings.shrinkStartDelaySeconds;
@@ -277,6 +313,8 @@ public final class Arena {
     public double outsideDistance(Location loc) {
         Location pos1 = this.pos1, pos2 = this.pos2;
         if (pos1 == null || pos2 == null) return 0.0;
+        // Сразу после переноса в финал игроки ещё не успели оказаться внутри области.
+        if (finalBattle && System.currentTimeMillis() < finalGraceUntil) return 0.0;
         double dx = Math.max(0.0, Math.abs(loc.getX() - shrinkCenterX()) - currentHalfX());
         double dz = Math.max(0.0, Math.abs(loc.getZ() - shrinkCenterZ()) - currentHalfZ());
         return Math.max(dx, dz);
@@ -321,4 +359,64 @@ public final class Arena {
         double y = lobby != null ? lobby.getY() : (pos1 == null ? world.getMinHeight() + 1.0 : pos1.getY());
         return new Location(world, shrinkCenterX(), y, shrinkCenterZ());
     }
+
+    // ---- Финальная битва ----
+    public Location finalPos1() { Location v = this.finalPos1; return v == null ? null : v.clone(); }
+    public Location finalPos2() { Location v = this.finalPos2; return v == null ? null : v.clone(); }
+    public void setFinalPos1(Location loc) { finalPos1 = loc == null ? null : loc.clone(); }
+    public void setFinalPos2(Location loc) { finalPos2 = loc == null ? null : loc.clone(); }
+    public boolean hasFinalRegion() { return finalPos1 != null && finalPos2 != null; }
+    public List<Location> finalSpawns() { return finalSpawns.stream().map(Location::clone).toList(); }
+    public List<Location> mutableFinalSpawns() { return finalSpawns; }
+    public void addFinalSpawn(Location loc) { if (loc != null) finalSpawns.add(loc.clone()); }
+    public boolean removeLastFinalSpawn() {
+        if (finalSpawns.isEmpty()) return false;
+        finalSpawns.remove(finalSpawns.size() - 1);
+        return true;
+    }
+    public void clearFinalSpawns() { finalSpawns.clear(); }
+    public boolean finalBattle() { return finalBattle; }
+    public void setFinalBattle(boolean value, long graceMillis) {
+        finalBattle = value;
+        finalGraceUntil = value ? System.currentTimeMillis() + Math.max(0L, graceMillis) : 0L;
+    }
+    public boolean finalBattleEnabled() { return settings.finalBattleEnabled; }
+    public long finalCountdownStart() { return finalCountdownStart; }
+    public void startFinalCountdown() { finalCountdownStart = System.currentTimeMillis(); }
+    public long finalCountdownRemainingSeconds() {
+        if (finalCountdownStart == 0) return 0L;
+        long total = Math.max(0, settings.finalBattleCountdownSeconds);
+        long elapsedMillis = System.currentTimeMillis() - finalCountdownStart;
+        return Math.max(0L, (long) Math.ceil((total * 1000L - elapsedMillis) / 1000.0));
+    }
+
+    public long rollbackSince() { return rollbackSince; }
+    public Set<String> rollbackUsers() { return rollbackUsers; }
+    public void markRollbackStart(long sinceMillis, java.util.Collection<String> users) {
+        rollbackSince = sinceMillis;
+        rollbackUsers.clear();
+        rollbackUsers.addAll(users);
+    }
+    public void restoreRollback(long sinceMillis, java.util.Collection<String> users) { markRollbackStart(sinceMillis, users); }
+    public void clearRollback() { rollbackSince = 0; rollbackUsers.clear(); }
+    private boolean finalBattleRegionActive() { return finalBattle && hasFinalRegion(); }
+    public double finalMinX() { Location a = finalPos1, b = finalPos2; return a == null || b == null ? 0.0 : Math.min(a.getBlockX(), b.getBlockX()); }
+    public double finalMaxX() { Location a = finalPos1, b = finalPos2; return a == null || b == null ? 0.0 : Math.max(a.getBlockX(), b.getBlockX()) + 1.0; }
+    public double finalMinZ() { Location a = finalPos1, b = finalPos2; return a == null || b == null ? 0.0 : Math.min(a.getBlockZ(), b.getBlockZ()); }
+    public double finalMaxZ() { Location a = finalPos1, b = finalPos2; return a == null || b == null ? 0.0 : Math.max(a.getBlockZ(), b.getBlockZ()) + 1.0; }
+    public double finalMinY() { Location a = finalPos1, b = finalPos2; return a == null || b == null ? 0.0 : Math.min(a.getBlockY(), b.getBlockY()); }
+    public double finalMaxY() { Location a = finalPos1, b = finalPos2; return a == null || b == null ? 0.0 : Math.max(a.getBlockY(), b.getBlockY()) + 1.0; }
+    public double finalCenterX() { return (finalMinX() + finalMaxX()) / 2.0; }
+    public double finalCenterZ() { return (finalMinZ() + finalMaxZ()) / 2.0; }
+    public double finalHalfX() { return Math.max(1.0, (finalMaxX() - finalMinX()) / 2.0); }
+    public double finalHalfZ() { return Math.max(1.0, (finalMaxZ() - finalMinZ()) / 2.0); }
+
+    // ---- Типы лута арены ----
+    public boolean isLootTypeEnabled(String id) { return id != null && !disabledLootTypes.contains(id.toLowerCase(java.util.Locale.ROOT)); }
+    public void setLootTypeEnabled(String id, boolean enabled) {
+        if (id == null) return;
+        String key = id.toLowerCase(java.util.Locale.ROOT);
+        if (enabled) disabledLootTypes.remove(key); else disabledLootTypes.add(key);
+    }
+    public Set<String> disabledLootTypes() { return disabledLootTypes; }
 }

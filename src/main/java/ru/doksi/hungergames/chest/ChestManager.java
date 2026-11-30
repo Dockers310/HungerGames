@@ -2,7 +2,11 @@ package ru.doksi.hungergames.chest;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockState;
+import org.bukkit.block.Chest;
+import org.bukkit.block.DoubleChest;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.Location;
@@ -17,6 +21,9 @@ import java.io.File;
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Consumer;
 
 public final class ChestManager {
     private final HungerGamesPlugin plugin;
@@ -152,7 +159,8 @@ public final class ChestManager {
         if (inventory == null) return false;
         return switch (inventory.getType()) {
             case CHEST, BARREL, DISPENSER, DROPPER, HOPPER, SHULKER_BOX -> true;
-            default -> false;
+            // Полки, горшки, печи и прочие контейнеры-блоки.
+            default -> inventory.getHolder() instanceof BlockState;
         };
     }
 
@@ -185,6 +193,106 @@ public final class ChestManager {
             case SHULKER_BOX -> "Шалкер-бокс";
             default -> "Контейнер (" + block.getType().translationKey() + ")";
         };
+    }
+
+    /** Результат массового назначения: сколько контейнеров получило тип и сколько по каждому типу. */
+    public record AssignResult(int assigned, Map<String, Integer> perType) { }
+
+    /**
+     * Массовое назначение берёт ВСЕ блоки-контейнеры с инвентарём: сундуки, бочки, шалкеры, раздатчики, выбрасыватели,
+     * воронки, печи, варочные стойки, полки, резные книжные полки, декорированные горшки и т. д.
+     * Исключить типы можно в config.yml: loot.bulk-exclude (например, DISPENSER, HOPPER).
+     */
+    public boolean isBulkAssignable(BlockState state) {
+        if (!(state instanceof InventoryHolder holder)) return false;
+        Inventory inventory = holder.getInventory();
+        if (inventory == null || inventory.getSize() <= 0) return false;
+        for (String excluded : plugin.getConfig().getStringList("loot.bulk-exclude")) {
+            if (excluded.equalsIgnoreCase(state.getType().name())) return false;
+        }
+        return true;
+    }
+
+    /** Типы лута, включённые для арены. */
+    public List<ChestTemplate> enabledTemplates(Arena arena) {
+        List<ChestTemplate> result = new ArrayList<>();
+        for (ChestTemplate t : templates()) if (arena.isLootTypeEnabled(t.id())) result.add(t);
+        return result;
+    }
+
+    /**
+     * Находит все сундуки, бочки и шалкеры внутри границ арены и случайно назначает каждому один из включённых
+     * типов лута. Ранее заданные назначения этих контейнеров заменяются. Работает по чанкам арены через планировщик
+     * региона каждого чанка (Folia). Callback вызывается из потока региона или null, если мир арены недоступен.
+     */
+    public void assignAllRandom(Arena arena, Consumer<AssignResult> done) {
+        World world = arena.worldUid() == null ? null : Bukkit.getWorld(arena.worldUid());
+        Location p1 = arena.pos1(), p2 = arena.pos2();
+        List<ChestTemplate> pool = enabledTemplates(arena);
+        if (world == null || p1 == null || p2 == null || pool.isEmpty() || !plugin.isEnabled()) { done.accept(null); return; }
+        int minCx = (int) Math.floor(Math.min(p1.getX(), p2.getX())) >> 4;
+        int maxCx = (int) Math.floor(Math.max(p1.getX(), p2.getX())) >> 4;
+        int minCz = (int) Math.floor(Math.min(p1.getZ(), p2.getZ())) >> 4;
+        int maxCz = (int) Math.floor(Math.max(p1.getZ(), p2.getZ())) >> 4;
+        List<int[]> chunks = new ArrayList<>();
+        for (int cx = minCx; cx <= maxCx; cx++) for (int cz = minCz; cz <= maxCz; cz++) chunks.add(new int[]{cx, cz});
+
+        Map<String, String> found = new ConcurrentHashMap<>();
+        Set<String> skippedHalves = ConcurrentHashMap.newKeySet();
+        AtomicInteger remaining = new AtomicInteger(chunks.size());
+        Runnable finishOne = () -> {
+            if (remaining.decrementAndGet() != 0) return;
+            Map<String, String> map = arenaChests.computeIfAbsent(arena.id().toLowerCase(Locale.ROOT), k -> new ConcurrentHashMap<>());
+            // Вторая половина двойного сундука отдельно не регистрируется: лут заполняет весь сундук целиком.
+            for (String half : skippedHalves) map.remove(half);
+            map.putAll(found);
+            save();
+            Map<String, Integer> perType = new TreeMap<>();
+            for (String type : found.values()) perType.merge(type, 1, Integer::sum);
+            done.accept(new AssignResult(found.size(), perType));
+        };
+        for (int[] chunk : chunks) {
+            final int cx = chunk[0], cz = chunk[1];
+            // gen=false: чанки, которых нет на диске, не создаём — контейнеров в них быть не может.
+            world.getChunkAtAsync(cx, cz, false).whenComplete((loaded, error) -> {
+                if (error != null || loaded == null) { finishOne.run(); return; }
+                plugin.getServer().getRegionScheduler().run(plugin, world, cx, cz, ignored -> {
+                    try {
+                        for (BlockState state : loaded.getTileEntities(false)) {
+                            if (!isBulkAssignable(state)) continue;
+                            if (!arena.insideOuter(state.getLocation(), 0.0)) continue;
+                            if (state instanceof Chest chest && chest.getInventory().getHolder() instanceof DoubleChest doubleChest
+                                    && doubleChest.getLeftSide(false) instanceof Chest left) {
+                                Location leftLoc = left.getLocation();
+                                Location here = state.getLocation();
+                                if (leftLoc.getBlockX() != here.getBlockX() || leftLoc.getBlockY() != here.getBlockY()
+                                        || leftLoc.getBlockZ() != here.getBlockZ()) {
+                                    skippedHalves.add(chestKey(here.getBlockX(), here.getBlockY(), here.getBlockZ(), world.getUID()));
+                                    continue;
+                                }
+                            }
+                            Location at = state.getLocation();
+                            ChestTemplate pick = pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
+                            found.put(chestKey(at.getBlockX(), at.getBlockY(), at.getBlockZ(), world.getUID()), pick.id().toLowerCase(Locale.ROOT));
+                        }
+                    } catch (RuntimeException e) {
+                        plugin.getLogger().warning("Арена " + arena.id() + ": ошибка при обходе чанка " + cx + "," + cz + ": " + e);
+                    } finally {
+                        finishOne.run();
+                    }
+                });
+            });
+        }
+    }
+
+    /** Снимает назначение лута со всех контейнеров арены. Сами контейнеры и их содержимое не трогаются. */
+    public int clearAssignments(Arena arena) {
+        Map<String, String> map = arenaChests.get(arena.id().toLowerCase(Locale.ROOT));
+        if (map == null || map.isEmpty()) return 0;
+        int count = map.size();
+        map.clear();
+        save();
+        return count;
     }
 
     public void removeArena(String arenaId) {
