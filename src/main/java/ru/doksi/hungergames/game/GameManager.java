@@ -11,6 +11,7 @@ import org.bukkit.boss.BarColor;
 import org.bukkit.boss.BarStyle;
 import org.bukkit.boss.BossBar;
 import org.bukkit.entity.Player;
+import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.event.entity.EntityDamageEvent;
 import ru.doksi.hungergames.HungerGamesPlugin;
 import ru.doksi.hungergames.arena.Arena;
@@ -52,6 +53,8 @@ public final class GameManager {
     private final Map<String, MatchSession> sessions = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<UUID, Arena> observers = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<UUID, ObserverState> observerStates = new java.util.concurrent.ConcurrentHashMap<>();
+    // Обычные игроки, наблюдающие через /hg spectator: мут чата и голоса, команды запрещены.
+    private final Set<UUID> restrictedSpectators = java.util.concurrent.ConcurrentHashMap.newKeySet();
     // Место, откуда игрок пришёл на арену. Инвентарь во время сбора не сохраняется и не меняется.
     private final Map<UUID, Location> returnLocations = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<UUID, Player> onlinePlayers = new java.util.concurrent.ConcurrentHashMap<>();
@@ -69,7 +72,7 @@ public final class GameManager {
 
     public static final class MatchSession {
         private final String id;
-        private final long startedAt;
+        private volatile long startedAt;
         private volatile boolean started;
         private final Map<UUID, PlayerSnapshot> snapshots = new java.util.concurrent.ConcurrentHashMap<>();
         private final Set<UUID> unavailable = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -82,6 +85,7 @@ public final class GameManager {
         }
         public String id() { return id; }
         public long startedAt() { return startedAt; }
+        void setStartedAt(long value) { this.startedAt = value; }
         /** false, пока идёт сохранение вещей участников перед стартом. */
         public boolean started() { return started; }
         public Map<UUID, PlayerSnapshot> snapshots() { return snapshots; }
@@ -128,6 +132,7 @@ public final class GameManager {
         bossBarViewers.clear();
         observers.clear();
         observerStates.clear();
+        restrictedSpectators.clear();
         returnLocations.clear();
         staffOnline.clear();
         onlinePlayers.clear();
@@ -144,6 +149,7 @@ public final class GameManager {
         // должны быть удалены. Иначе firstFreeSpawnSlot() считает старые точки занятыми
         // и следующую игру на этой же арене начать невозможно.
         arena.spawnSlots().clear();
+        arena.setFinalBattle(false, 0L);
         arena.setState(ArenaState.WAITING);
         arena.setCollecting(false);
     }
@@ -158,6 +164,7 @@ public final class GameManager {
                         case GAME -> tickGame(arena);
                         default -> { }
                     }
+                    enforceParticipants(arena);
                 }
             } catch (RuntimeException e) {
                 plugin.getLogger().log(Level.SEVERE, "Ошибка в цикле матча на арене " + arena.id(), e);
@@ -175,8 +182,8 @@ public final class GameManager {
 
         MatchSession session = sessions.get(arenaKey(arena));
         if (session == null) {
-            // За секунду до старта сохраняем вещи участников; матч начнётся следующим шагом.
-            if (elapsed >= total - 1) beginMatchPreparation(arena);
+            // Обычно сессия уже есть: она создаётся при первой записи игрока. Это страховка.
+            beginMatchPreparation(arena);
             return;
         }
         if (elapsed < total) return;
@@ -207,7 +214,8 @@ public final class GameManager {
         if (arena.activePlayers().size() <= 1) { finish(arena); return; }
         BorderMode modeBefore = arena.effectiveBorderMode();
         createOrUpdateBossBar(arena);
-        if (arena.shrinkActive()) {
+        tickFinalBattle(arena);
+        if (arena.shrinkActive() && !arena.finalBattle()) {
             int stage = (int) Math.min(arena.settings().shrinkStages,
                     ((arena.phaseElapsedSeconds() - arena.settings().shrinkStartDelaySeconds) /
                             Math.max(1L, arena.settings().shrinkStageDurationSeconds)) + 1);
@@ -225,6 +233,94 @@ public final class GameManager {
             }
         }
         refillIfNeeded(arena);
+    }
+
+    /** Участники не должны сидеть/ездить (GSit, лодки, лошади). Выполняется в потоках игроков. */
+    private void enforceParticipants(Arena arena) {
+        if (arena.participants().isEmpty() && arena.activePlayers().isEmpty()) return;
+        Set<UUID> ids = new HashSet<>(arena.participants());
+        ids.addAll(arena.activePlayers());
+        for (UUID uuid : ids) {
+            Player player = onlinePlayers.get(uuid);
+            if (player == null) continue;
+            scheduler.entity(player, () -> {
+                if (!player.isOnline()) return;
+                if (player.isInsideVehicle()) player.leaveVehicle();
+                if (!player.getPassengers().isEmpty()) player.eject();
+            });
+        }
+    }
+
+    /** Через сколько после переноса в финал граница ещё не наказывает за нахождение вне области. */
+    private static final long FINAL_GRACE_MILLIS = 6000L;
+
+    /** Живых осталось не больше порога: запускаем отсчёт, по его окончании переносим всех в область финала. */
+    private void tickFinalBattle(Arena arena) {
+        if (arena.finalBattle() || !arena.finalBattleEnabled() || !arena.hasFinalRegion()) return;
+        int alive = arena.activePlayers().size();
+        if (alive < 2 || alive > arena.settings().finalBattlePlayers) return;
+        if (arena.finalCountdownStart() == 0) {
+            arena.startFinalCountdown();
+            broadcast(arena, "final-battle-countdown", "seconds", arena.settings().finalBattleCountdownSeconds, "players", alive);
+        }
+        long remaining = arena.finalCountdownRemainingSeconds();
+        if (remaining > 0) {
+            if (remaining <= 5 || remaining == 10 || remaining == 20 || remaining == 30 || remaining == 60) broadcast(arena, "final-battle-timer", "seconds", remaining);
+            return;
+        }
+        startFinalBattle(arena);
+    }
+
+    /** Переносим оставшихся игроков в область финальной битвы. Граница финала не сужается и внутри не бьёт. */
+    private void startFinalBattle(Arena arena) {
+        if (!arena.finalBattleEnabled() || !arena.hasFinalRegion()) return;
+        List<UUID> ids = new ArrayList<>(arena.activePlayers());
+        if (ids.size() < 2) return;
+        World world = arena.worldUid() == null ? null : Bukkit.getWorld(arena.worldUid());
+        if (world == null) return;
+        arena.setFinalBattle(true, FINAL_GRACE_MILLIS);
+        broadcast(arena, "final-battle-started");
+        List<Location> spawns = arena.finalSpawns();
+        for (int i = 0; i < ids.size(); i++) {
+            Player player = onlinePlayers.get(ids.get(i));
+            if (player == null) continue;
+            teleportToFinal(player, arena, world, i < spawns.size() ? spawns.get(i) : null);
+        }
+        createOrUpdateBossBar(arena);
+    }
+
+    private void teleportToFinal(Player player, Arena arena, World world, Location target) {
+        if (target != null && target.getWorld() != null) {
+            safeTeleport(player, target);
+            return;
+        }
+        // Точки финала не заданы: ищем безопасное место внутри области рядом с её центром.
+        Location center = new Location(world, arena.finalCenterX(), arena.finalMinY(), arena.finalCenterZ());
+        scheduler.region(center, () -> {
+            Location found = findSafeInFinalRegion(arena, world);
+            if (found == null) {
+                arena.setFinalBattle(false, 0L);
+                broadcast(arena, "final-battle-failed");
+                return;
+            }
+            safeTeleport(player, found);
+        });
+    }
+
+    private Location findSafeInFinalRegion(Arena arena, World world) {
+        double reachX = Math.min(8.0, arena.finalHalfX() * 0.8);
+        double reachZ = Math.min(8.0, arena.finalHalfZ() * 0.8);
+        int minY = (int) Math.max(world.getMinHeight() + 1, Math.floor(arena.finalMinY()));
+        int maxY = (int) Math.min(world.getMaxHeight() - 3, Math.ceil(arena.finalMaxY()));
+        java.util.concurrent.ThreadLocalRandom random = java.util.concurrent.ThreadLocalRandom.current();
+        for (int attempt = 0; attempt < 40; attempt++) {
+            int x = (int) Math.floor(arena.finalCenterX() + (random.nextDouble() * 2 - 1) * reachX);
+            int z = (int) Math.floor(arena.finalCenterZ() + (random.nextDouble() * 2 - 1) * reachZ);
+            for (int y = maxY; y >= minY; y--) {
+                if (isStandable(world, x, y, z)) return new Location(world, x + 0.5, y, z + 0.5);
+            }
+        }
+        return null;
     }
 
     private void refillIfNeeded(Arena arena) {
@@ -262,6 +358,8 @@ public final class GameManager {
             if (player == null) continue;
             scheduler.entity(player, () -> {
                 if (!arena.activePlayers().contains(player.getUniqueId())) return;
+                // Сидящего (GSit, лодка, лошадь) граница раньше не задевала: снимаем с транспорта.
+                if (player.isInsideVehicle()) player.leaveVehicle();
                 double outside = arena.outsideDistance(player.getLocation());
                 if (outside <= 0) return;
                 double blocks = Math.ceil(outside);
@@ -301,8 +399,9 @@ public final class GameManager {
         double targetZ = clamp(from.getZ(), minZ, maxZ);
 
         Location direct = new Location(from.getWorld(), targetX, from.getY(), targetZ, from.getYaw(), from.getPitch());
-        Location directSafe = highestSafeLocation(from.getWorld(), targetX, targetZ, arena);
-        if (directSafe != null) return directSafe;
+        // Арена может быть пещерой: поверхность над ней — не арена. Ищем место на той же высоте, где стоит игрок.
+        Location directSafe = nearestSafeLocation(from.getWorld(), targetX, targetZ, from.getY(), arena);
+        if (directSafe != null) return withLook(directSafe, from);
 
         // Редкий случай: прямо у границы находится глубокая вода/пещера/препятствие.
         // Ищем ближайшую безопасную колонну вокруг проекции на границу.
@@ -315,7 +414,7 @@ public final class GameManager {
             for (int dz = -radius; dz <= radius; dz++) {
                 double columnX = baseX + 0.5 + dx;
                 double columnZ = baseZ + 0.5 + dz;
-                Location candidate = highestSafeLocation(from.getWorld(), columnX, columnZ, arena);
+                Location candidate = nearestSafeLocation(from.getWorld(), columnX, columnZ, from.getY(), arena);
                 if (candidate == null || !insideCurrentShrink(arena, candidate)) continue;
                 double distance = candidate.distanceSquared(direct);
                 if (distance < bestDistance) {
@@ -324,7 +423,16 @@ public final class GameManager {
                 }
             }
         }
-        return best;
+        if (best != null) return withLook(best, from);
+        // Безопасного места рядом нет: остаёмся на той же высоте и просто возвращаем игрока за границу.
+        return direct;
+    }
+
+    private Location withLook(Location target, Location from) {
+        Location out = target.clone();
+        out.setYaw(from.getYaw());
+        out.setPitch(from.getPitch());
+        return out;
     }
 
     private boolean insideCurrentShrink(Arena arena, Location location) {
@@ -335,8 +443,9 @@ public final class GameManager {
     private void scheduleSoftBorderSurfaceCorrection(Player player, Arena arena, Location target, Vector push) {
         if (player == null || arena == null || target == null) return;
         scheduler.region(target, () -> {
-            Location safe = highestSafeLocation(target.getWorld(), target.getX(), target.getZ(), arena);
+            Location safe = nearestSafeLocation(target.getWorld(), target.getX(), target.getZ(), target.getY(), arena);
             if (safe == null) safe = target.clone();
+            else { safe.setYaw(target.getYaw()); safe.setPitch(target.getPitch()); }
             final Location destination = safe;
             scheduler.entity(player, () -> {
                 if (!player.isOnline() || !arena.activePlayers().contains(player.getUniqueId())) return;
@@ -354,31 +463,40 @@ public final class GameManager {
         return Math.max(min, Math.min(max, value));
     }
 
-    private Location highestSafeLocation(World world, double x, double z, Arena arena) {
+    /** Радиус вертикального поиска безопасной точки вокруг высоты игрока (в блоках). */
+    private static final int SAFE_SEARCH_RADIUS = 24;
+
+    /**
+     * Безопасная точка в колонне (x, z), ближайшая по высоте к aroundY. В отличие от поиска «самого верхнего блока»
+     * не уводит игрока на поверхность над пещерой: арена здесь может быть подземной.
+     */
+    private Location nearestSafeLocation(World world, double x, double z, double aroundY, Arena arena) {
         if (world == null) return null;
         int bx = (int) Math.floor(x);
         int bz = (int) Math.floor(z);
-        int highest = world.getHighestBlockYAt(bx, bz);
-        if (highest < world.getMinHeight() || highest >= world.getMaxHeight() - 2) return null;
-        for (int y = highest; y >= world.getMinHeight() + 1; y--) {
-            org.bukkit.block.Block ground = world.getBlockAt(bx, y, bz);
-            org.bukkit.block.Block feet = world.getBlockAt(bx, y + 1, bz);
-            org.bukkit.block.Block head = world.getBlockAt(bx, y + 2, bz);
-            if (!ground.getType().isAir() && !ground.isLiquid() && feet.isPassable() && head.isPassable() && !feet.isLiquid() && !head.isLiquid()) {
-                Location result = new Location(world, bx + 0.5, y + 1.0, bz + 0.5);
-                if (arena.insideOuter(result)) return result;
-            }
-        }
-        for (int y = highest; y <= Math.min(world.getMaxHeight() - 3, highest + 4); y++) {
-            org.bukkit.block.Block current = world.getBlockAt(bx, y, bz);
-            org.bukkit.block.Block above = world.getBlockAt(bx, y + 1, bz);
-            org.bukkit.block.Block head = world.getBlockAt(bx, y + 2, bz);
-            if (current.isLiquid() && above.isPassable() && head.isPassable()) {
-                Location result = new Location(world, bx + 0.5, y + 1.0, bz + 0.5);
-                if (arena.insideOuter(result)) return result;
+        int minY = world.getMinHeight() + 1;
+        int maxY = world.getMaxHeight() - 3;
+        int startY = Math.max(minY, Math.min(maxY, (int) Math.floor(aroundY)));
+        for (int d = 0; d <= SAFE_SEARCH_RADIUS; d++) {
+            for (int sign = -1; sign <= 1; sign += 2) {
+                if (d == 0 && sign == 1) continue;
+                int y = startY + sign * d;
+                if (y < minY || y > maxY) continue;
+                if (!isStandable(world, bx, y, bz)) continue;
+                Location result = new Location(world, bx + 0.5, y, bz + 0.5);
+                if (arena == null || arena.insideOuter(result)) return result;
             }
         }
         return null;
+    }
+
+    /** y — блок, в котором окажутся ноги: под ногами твёрдый блок, ноги и голова свободны и не в жидкости. */
+    private boolean isStandable(World world, int x, int y, int z) {
+        org.bukkit.block.Block ground = world.getBlockAt(x, y - 1, z);
+        org.bukkit.block.Block feet = world.getBlockAt(x, y, z);
+        org.bukkit.block.Block head = world.getBlockAt(x, y + 1, z);
+        return ground.getType().isSolid() && !ground.isLiquid()
+                && feet.isPassable() && head.isPassable() && !feet.isLiquid() && !head.isLiquid();
     }
 
     public Arena findJoinableArena() {
@@ -391,13 +509,36 @@ public final class GameManager {
         return null;
     }
 
-    /** Запись игрока на арену. Вызывается из потока игрока. Инвентарь не сохраняется и не меняется. */
+    /** Проверка перед записью: меню закрыто, курсор пуст, игрок не в транспорте (в том числе GSit) и не лежит. */
+    private boolean canEnterNow(Player player) {
+        if (player.isInsideVehicle() || player.isSleeping()) return false;
+        if (player.getPose() == org.bukkit.entity.Pose.SLEEPING) return false;
+        if (!player.getPassengers().isEmpty()) return false;
+        if (!player.getItemOnCursor().getType().isAir()) return false;
+        InventoryType top = player.getOpenInventory().getTopInventory().getType();
+        return top == InventoryType.CRAFTING || top == InventoryType.CREATIVE;
+    }
+
+    private MatchSession ensureSession(Arena arena) {
+        return sessions.computeIfAbsent(arenaKey(arena), key -> {
+            long now = System.currentTimeMillis();
+            return new MatchSession(arena.id() + "-" + now, now);
+        });
+    }
+
+    /**
+     * Запись игрока на арену. Вызывается из потока игрока.
+     * Вещи и состояние игрока сохраняются на диск и инвентарь очищается сразу при записи: так до старта
+     * ни у кого нет предметов «из дома». Вернутся они при выходе, выбывании или конце матча.
+     */
     public boolean join(Player player, Arena arena) {
         if (player == null || arena == null) return false;
+        if (!canEnterNow(player)) { plugin.send(player, "join-blocked-state"); return false; }
         UUID uuid = player.getUniqueId();
         int freeSpawnIndex;
         Location spawn;
         boolean restoreFirst = false;
+        MatchSession session = null;
         synchronized (stateLock) {
             if (arena.state() != ArenaState.WAITING || !arena.collecting()) { plugin.send(player, "join-open-only"); return false; }
             List<Location> spawns = arena.spawns();
@@ -413,6 +554,7 @@ public final class GameManager {
                 spawn = null;
             } else {
                 spawn = spawns.get(freeSpawnIndex);
+                session = ensureSession(arena);
                 arena.participants().add(uuid);
                 arena.assignSpawnSlot(uuid, freeSpawnIndex);
             }
@@ -423,6 +565,14 @@ public final class GameManager {
             return false;
         }
         returnLocations.put(uuid, player.getLocation().clone());
+        if (!prepareParticipant(player, arena, session)) {
+            synchronized (stateLock) {
+                arena.participants().remove(uuid);
+                arena.clearSpawnSlot(uuid);
+            }
+            returnLocations.remove(uuid);
+            return false;
+        }
         safeTeleport(player, spawn);
         plugin.send(player, "joined", "arena", arena.id(), "slot", freeSpawnIndex + 1);
         plugin.getArenaManager().save();
@@ -443,16 +593,31 @@ public final class GameManager {
             arena.assignSpawnSlot(uuid, slot);
         }
         Player target = onlinePlayers.get(uuid);
-        if (target != null) {
-            scheduler.entity(target, () -> {
-                if (!target.isOnline() || !isWaitingParticipant(arena, uuid)) return;
-                returnLocations.put(uuid, target.getLocation().clone());
-                teleportParticipantToAssignedSpawn(target, arena);
-                plugin.send(target, "participant-added-you", "arena", arena.id());
-            });
-        }
+        if (target != null) scheduler.entity(target, () -> enrollOnline(target, arena, true));
         plugin.getArenaManager().save();
         return ParticipantChange.OK;
+    }
+
+    /**
+     * Участник уже в списке, а игрок онлайн: сохраняем его вещи, очищаем инвентарь и ставим на назначенную точку.
+     * Вызывается из потока игрока.
+     */
+    private void enrollOnline(Player player, Arena arena, boolean notify) {
+        UUID uuid = player.getUniqueId();
+        if (!player.isOnline() || !isWaitingParticipant(arena, uuid)) return;
+        MatchSession session = ensureSession(arena);
+        if (notify) returnLocations.put(uuid, player.getLocation().clone());
+        else returnLocations.putIfAbsent(uuid, player.getLocation().clone());
+        if (!session.snapshots().containsKey(uuid) && !prepareParticipant(player, arena, session)) {
+            synchronized (stateLock) {
+                arena.participants().remove(uuid);
+                arena.clearSpawnSlot(uuid);
+            }
+            returnLocations.remove(uuid);
+            return;
+        }
+        teleportParticipantToAssignedSpawn(player, arena);
+        if (notify) plugin.send(player, "participant-added-you", "arena", arena.id());
     }
 
     /** Удаление участника сотрудником во время сбора: игрок возвращается туда, откуда пришёл. */
@@ -462,12 +627,15 @@ public final class GameManager {
             if (arena.state() != ArenaState.WAITING) return ParticipantChange.LOCKED;
             if (!arena.participants().remove(uuid)) return ParticipantChange.NOT_FOUND;
             arena.clearSpawnSlot(uuid);
+            MatchSession session = sessions.get(arenaKey(arena));
+            if (session != null) session.snapshots().remove(uuid);
         }
         Player target = onlinePlayers.get(uuid);
         if (target != null) {
             scheduler.entity(target, () -> {
                 if (!target.isOnline()) return;
-                returnToPreviousPlace(target);
+                // Вещи, сохранённые при записи, возвращаются вместе с прежним местом.
+                if (!restoreIfPending(target, null, null)) returnToPreviousPlace(target);
                 plugin.send(target, "participant-removed-you", "arena", arena.id());
             });
         }
@@ -562,22 +730,25 @@ public final class GameManager {
         if (arena == null) return false;
         synchronized (stateLock) {
             if (arena.state() != ArenaState.WAITING || arena.collecting()) return false;
-            if (arena.participants().size() < arena.minPlayers() || arena.spawns().isEmpty() || arena.participants().size() > arena.spawns().size()) return false;
+            // Достаточно двух игроков: сотрудник сам решает, начинать ли игру при неполном наборе.
+            int min = arena.startMinPlayers();
+            if (arena.participants().size() < min || arena.spawns().isEmpty() || arena.participants().size() > arena.spawns().size()) return false;
             // onlinePlayers — это потокобезопасный кэш, который обновляется при join/quit.
             // Не вызываем Player.isOnline() из глобального региона Folia.
             long online = arena.participants().stream().filter(uuid -> onlinePlayers.get(uuid) != null).count();
-            if (online < arena.minPlayers()) return false;
+            if (online < min) return false;
             arena.setState(ArenaState.COUNTDOWN);
+            // Вещи записавшихся игроков уже сохранены; здесь дособираем тех, кого добавили без входа на арену.
+            beginMatchPreparation(arena);
             return true;
         }
     }
 
-    /** Шаг 1 старта: в потоке каждого участника сохраняем его вещи на диск и очищаем инвентарь. */
+    /** Дособирает вещи участников, у которых их ещё нет в снимке: действия выполняются в потоке каждого игрока. */
     private void beginMatchPreparation(Arena arena) {
-        String matchId = arena.id() + "-" + System.currentTimeMillis();
-        MatchSession session = new MatchSession(matchId, System.currentTimeMillis());
-        sessions.put(arenaKey(arena), session);
+        MatchSession session = ensureSession(arena);
         for (UUID uuid : new ArrayList<>(arena.participants())) {
+            if (session.snapshots().containsKey(uuid)) continue;
             Player player = onlinePlayers.get(uuid);
             // Не читаем состояние Player из глобального региона Folia.
             // Если игрок отсутствует в кэше, его quit уже обработан или игрок недоступен.
@@ -588,22 +759,29 @@ public final class GameManager {
 
     private boolean isPreparing(Arena arena, MatchSession session, UUID uuid) {
         return sessions.get(arenaKey(arena)) == session && !session.started()
-                && arena.state() == ArenaState.COUNTDOWN && arena.participants().contains(uuid);
+                && (arena.state() == ArenaState.WAITING || arena.state() == ArenaState.COUNTDOWN)
+                && arena.participants().contains(uuid);
     }
 
-    /** Выполняется в потоке игрока. Порядок важен: снимок → файл на диске → очистка инвентаря. */
-    private void prepareParticipant(Player player, Arena arena, MatchSession session) {
+    /**
+     * Выполняется в потоке игрока. Порядок важен: снимок → файл на диске → очистка инвентаря.
+     *
+     * @return true, если вещи игрока сохранены и инвентарь очищен
+     */
+    private boolean prepareParticipant(Player player, Arena arena, MatchSession session) {
         UUID uuid = player.getUniqueId();
-        if (!isPreparing(arena, session, uuid) || session.snapshots().containsKey(uuid)) return;
-        if (!player.isOnline() || player.isDead()) { session.unavailable.add(uuid); return; }
+        if (session.snapshots().containsKey(uuid)) return true;
+        if (!isPreparing(arena, session, uuid)) return false;
+        if (!player.isOnline() || player.isDead()) { session.unavailable.add(uuid); return false; }
         if (restoreStore.has(uuid)) {
             // Остались невозвращённые вещи с прошлого матча: новый снимок их бы затёр.
             session.unavailable.add(uuid);
             restoreIfPending(player, null, "restored-after-leave");
-            return;
+            return false;
         }
         // Предметы из сетки крафта и с курсора возвращаются в инвентарь и попадают в снимок.
         player.closeInventory();
+        if (player.isInsideVehicle()) player.leaveVehicle();
         PlayerSnapshot snapshot = PlayerSnapshot.capture(player, returnLocations.get(uuid));
         try {
             restoreStore.save(uuid, player.getName(), arena.id(), session.id(), snapshot);
@@ -612,17 +790,18 @@ public final class GameManager {
             plugin.getLogger().log(Level.SEVERE, "Не удалось сохранить вещи игрока " + player.getName()
                     + " перед матчем. Инвентарь не очищен, игрок в матч не попадает.", e);
             plugin.send(player, "snapshot-failed");
-            return;
+            return false;
         }
         synchronized (stateLock) {
             if (!isPreparing(arena, session, uuid)) {
-                // Пока файл записывался, игру остановили. Инвентарь ещё не тронут.
+                // Пока файл записывался, игру остановили или игрока убрали. Инвентарь ещё не тронут.
                 restoreStore.delete(uuid);
-                return;
+                return false;
             }
             session.snapshots().put(uuid, snapshot);
         }
         snapshot.prepareForMatch(player);
+        return true;
     }
 
     /** Шаг 2 старта: в матч попадают только участники, чьи вещи уже лежат на диске. */
@@ -656,10 +835,20 @@ public final class GameManager {
         arena.spectators().clear();
         arena.prepareShrink();
         arena.setCurrentShrinkStage(0);
+        arena.setFinalBattle(false, 0L);
+        // Для отката арены через CoreProtect: с какого момента и чьи изменения откатывать.
+        List<String> rollbackNames = new ArrayList<>();
+        for (UUID uuid : arena.activePlayers()) {
+            Player participant = onlinePlayers.get(uuid);
+            String name = participant != null ? participant.getName() : Bukkit.getOfflinePlayer(uuid).getName();
+            if (name != null) rollbackNames.add(name);
+        }
+        arena.markRollbackStart(System.currentTimeMillis() - 10_000L, rollbackNames);
         arena.startBorderChangeClock();
         plugin.getChestManager().refill(arena);
         arena.markRefillNow();
         arena.setContainersDirty(true);
+        session.setStartedAt(System.currentTimeMillis());
         session.started = true;
         // Игрок уже был телепортирован на назначенный спавн при /hg join.
         // Повторно телепортировать его в момент START не нужно: это вызывало
@@ -787,6 +976,7 @@ public final class GameManager {
 
             for (UUID uuid : observers.keySet().stream().filter(id -> observers.get(id) == arena).toList()) {
                 observers.remove(uuid);
+                restrictedSpectators.remove(uuid);
                 ObserverState state = observerStates.remove(uuid);
                 Player player = onlinePlayers.get(uuid);
                 // Режим и место наблюдателя меняются только в его собственном потоке.
@@ -823,10 +1013,20 @@ public final class GameManager {
         // Also clear containers on manual/forced stop so no generated loot remains.
         plugin.getChestManager().clearContainers(arena);
         arena.setContainersDirty(false);
+        // Игра была: возвращаем арену в состояние до матча (CoreProtect).
+        plugin.getRollbackManager().rollbackArena(arena);
         plugin.getArenaManager().save();
     }
 
     public boolean observe(Player player, Arena arena, boolean spectatorMode) {
+        return observe(player, arena, spectatorMode, false);
+    }
+
+    /**
+     * @param restricted обычный игрок, наблюдающий через /hg spectator: мут чата и голоса, команды запрещены,
+     *                   телепортироваться за пределы арены нельзя
+     */
+    public boolean observe(Player player, Arena arena, boolean spectatorMode, boolean restricted) {
         if (arena == null || arena.state() == ArenaState.WAITING) { plugin.send(player, "observe-not-running"); return false; }
         UUID uuid = player.getUniqueId();
         for (Arena other : plugin.getArenaManager().all()) {
@@ -846,7 +1046,8 @@ public final class GameManager {
             if (previousArena != null && previousArena != arena) removeFromBossBars(player);
         }
 
-        if (spectatorMode) player.setGameMode(org.bukkit.GameMode.SPECTATOR);
+        if (restricted) restrictedSpectators.add(uuid); else restrictedSpectators.remove(uuid);
+        if (spectatorMode || restricted) player.setGameMode(org.bukkit.GameMode.SPECTATOR);
         else if (previous != null) {
             player.setGameMode(previous.previousGameMode());
             player.setAllowFlight(previous.previousAllowFlight());
@@ -860,7 +1061,7 @@ public final class GameManager {
         }
         if (target != null) safeTeleport(player, arena.clampToOuter(target));
         createOrUpdateBossBar(arena);
-        plugin.send(player, spectatorMode ? "observer-entered-spectator" : "observer-entered-normal", "arena", arena.id());
+        plugin.send(player, restricted ? "observer-entered-restricted" : spectatorMode ? "observer-entered-spectator" : "observer-entered-normal", "arena", arena.id());
         return true;
     }
 
@@ -868,6 +1069,7 @@ public final class GameManager {
     public void leaveObserver(Player player) {
         Arena arena = observers.remove(player.getUniqueId());
         ObserverState state = observerStates.remove(player.getUniqueId());
+        restrictedSpectators.remove(player.getUniqueId());
         if (arena == null && state == null) return;
         restoreObserver(player, state, "observer-left");
         removeFromBossBars(player);
@@ -884,6 +1086,32 @@ public final class GameManager {
     }
 
     public boolean isObserver(UUID uuid, Arena arena) { return observers.get(uuid) == arena; }
+    /** Обычный игрок в режиме наблюдения через /hg spectator (без чата, голоса и команд). */
+    public boolean isRestrictedSpectator(UUID uuid) { return uuid != null && restrictedSpectators.contains(uuid); }
+
+    /** Игрок записан на арену (сбор или идущий матч) — не наблюдатель. */
+    public boolean isRegisteredParticipant(UUID uuid) {
+        if (uuid == null) return false;
+        for (Arena arena : plugin.getArenaManager().all()) {
+            if (arena.participants().contains(uuid) || arena.activePlayers().contains(uuid)) return true;
+        }
+        return false;
+    }
+
+    /** Арена с идущей игрой, на которую можно прийти наблюдателем: из имени или первая подходящая. */
+    public Arena findObservableArena(String name) {
+        if (name != null) {
+            Arena arena = plugin.getArenaManager().get(name);
+            return arena != null && isObservable(arena) ? arena : null;
+        }
+        for (Arena arena : plugin.getArenaManager().all()) if (isObservable(arena)) return arena;
+        return null;
+    }
+
+    private boolean isObservable(Arena arena) {
+        ArenaState state = arena.state();
+        return state == ArenaState.COUNTDOWN || state == ArenaState.PROTECTION || state == ArenaState.GAME;
+    }
     public Arena observerArena(UUID uuid) { return observers.get(uuid); }
     public boolean isPluginTeleport(UUID uuid) { return pluginTeleports.contains(uuid); }
 
@@ -928,11 +1156,7 @@ public final class GameManager {
             if (isWaitingParticipant(arena, uuid)) {
                 participant = true;
                 assignParticipantSpawn(arena, uuid);
-                scheduler.entity(player, () -> {
-                    if (!player.isOnline() || !isWaitingParticipant(arena, uuid)) return;
-                    returnLocations.putIfAbsent(uuid, player.getLocation().clone());
-                    teleportParticipantToAssignedSpawn(player, arena);
-                });
+                scheduler.entity(player, () -> enrollOnline(player, arena, false));
                 break;
             }
         }
@@ -969,6 +1193,7 @@ public final class GameManager {
             ObserverState state = observerStates.remove(uuid);
             if (state != null) pendingObserverRestores.put(uuid, state);
             observers.remove(uuid);
+            restrictedSpectators.remove(uuid);
         }
         onlinePlayers.remove(uuid);
         staffOnline.remove(uuid);
@@ -1045,7 +1270,14 @@ public final class GameManager {
         return false;
     }
 
-    public MatchSession liveSession(Arena arena) { return sessions.get(arenaKey(arena)); }
+    /** Есть ли у арены сессия (сбор с уже сохранёнными вещами игроков или матч). */
+    public boolean hasSession(Arena arena) { return sessions.containsKey(arenaKey(arena)); }
+
+    /** Сессия идущего матча; сессия сбора (матч ещё не начался) здесь не возвращается. */
+    public MatchSession liveSession(Arena arena) {
+        MatchSession session = sessions.get(arenaKey(arena));
+        return session != null && session.started() ? session : null;
+    }
 
     public List<MatchHistoryManager.Result> liveResults(Arena arena) {
         MatchSession session = liveSession(arena);
@@ -1221,7 +1453,17 @@ public final class GameManager {
             }
             case GAME -> {
                 long beforeShrink = arena.settings().shrinkStartDelaySeconds;
-                if (elapsed < beforeShrink) {
+                if (!arena.finalBattle() && arena.finalCountdownStart() != 0) {
+                    long left = arena.finalCountdownRemainingSeconds();
+                    int total = Math.max(1, arena.settings().finalBattleCountdownSeconds);
+                    title = "&6СЕЙЧАС: &fФИНАЛ ЧЕРЕЗ: &c" + left + " сек. &7| Живых: &f" + arena.activePlayers().size();
+                    progress = Math.max(0.0, Math.min(1.0, left / (double) total));
+                    bar.setColor(BarColor.YELLOW);
+                } else if (arena.finalBattle()) {
+                    title = "&cСЕЙЧАС: &fФИНАЛЬНАЯ БИТВА &7| Граница финала не сужается &7| Живых: &f" + arena.activePlayers().size();
+                    progress = 1.0;
+                    bar.setColor(BarColor.RED);
+                } else if (elapsed < beforeShrink) {
                     long remaining = beforeShrink - elapsed;
                     title = "&bСЕЙЧАС: &fИГРА &7| До сужения: &f" + remaining + " сек. &7| Граница: &f" + arena.effectiveBorderMode().displayName() + " &7| Живых: &f" + arena.activePlayers().size();
                     progress = beforeShrink <= 0 ? 1.0 : Math.max(0.0, Math.min(1.0, remaining / (double) beforeShrink));

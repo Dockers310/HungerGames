@@ -1,6 +1,7 @@
 package ru.doksi.hungergames.listener;
 
 import com.destroystokyo.paper.event.player.PlayerPostRespawnEvent;
+import io.papermc.paper.event.player.AsyncChatEvent;
 import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
@@ -14,6 +15,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.player.PlayerBedEnterEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityMountEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
@@ -49,13 +51,15 @@ public final class HungerGamesListener implements Listener {
     private final NamespacedKey markerTypeKey;
     private final NamespacedKey spawnWandKey;
     private final NamespacedKey selectionWandKey;
+    private final NamespacedKey finalWandKey;
+    private final NamespacedKey finalSpawnWandKey;
     private final Map<UUID, DeathInfo> pendingDeaths = new java.util.concurrent.ConcurrentHashMap<>();
     // Двойное подтверждение изменения граничной точки.
     // Первый клик только просит подтверждение, второй такой же клик в течение 5 секунд меняет точку.
     private final Map<UUID, PendingPointChange> pendingPointChanges = new java.util.concurrent.ConcurrentHashMap<>();
 
     private record DeathInfo(Arena arena, String reason, String killer, UUID killerUuid) { }
-    private record PendingPointChange(int point, boolean remove, UUID worldUid, int x, int y, int z, long expiresAt) { }
+    private record PendingPointChange(boolean finalRegion, int point, boolean remove, UUID worldUid, int x, int y, int z, long expiresAt) { }
 
     public HungerGamesListener(HungerGamesPlugin plugin) {
         this.plugin = plugin;
@@ -63,6 +67,8 @@ public final class HungerGamesListener implements Listener {
         markerTypeKey = new NamespacedKey(plugin, "hg_marker_type");
         spawnWandKey = new NamespacedKey(plugin, "hg_spawn_wand");
         selectionWandKey = new NamespacedKey(plugin, "hg_selection_wand");
+        finalWandKey = new NamespacedKey(plugin, "hg_final_wand");
+        finalSpawnWandKey = new NamespacedKey(plugin, "hg_final_spawn_wand");
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -100,22 +106,69 @@ public final class HungerGamesListener implements Listener {
         }
     }
 
-    /** Во время матча участнику доступны только команды из списка match-commands.allowed. */
+    /**
+     * Ограничения команд:
+     * 1) наблюдатель из числа обычных игроков (/hg spectator) может только выйти: /hg leave;
+     * 2) записанный участник (сбор и матч) не может менять размер (/scale, /pscale и т. п.) — даже сотрудник;
+     * 3) остальные команды участнику доступны только из match-commands.allowed (сотрудников это не касается).
+     */
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     public void onCommand(PlayerCommandPreprocessEvent e) {
         Player p = e.getPlayer();
-        if (!plugin.getGameManager().isInActiveGame(p.getUniqueId())) return;
-        if (!plugin.getConfig().getBoolean("match-commands.restrict", true)) return;
-        if (plugin.getAccessManager().hasAccess(p)) return;
-        String label = e.getMessage().startsWith("/") ? e.getMessage().substring(1) : e.getMessage();
-        label = label.trim().split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
+        boolean restrictedSpectator = plugin.getGameManager().isRestrictedSpectator(p.getUniqueId());
+        boolean participant = plugin.getGameManager().isRegisteredParticipant(p.getUniqueId());
+        if (!restrictedSpectator && !participant) return;
+        String raw = e.getMessage().startsWith("/") ? e.getMessage().substring(1) : e.getMessage();
+        String[] parts = raw.trim().split("\\s+");
+        String label = parts.length == 0 ? "" : parts[0].toLowerCase(Locale.ROOT);
         int namespace = label.indexOf(':');
         if (namespace >= 0) label = label.substring(namespace + 1);
+
+        if (restrictedSpectator) {
+            boolean ownCommand = label.equals("hg") || label.equals("hungergames");
+            if (ownCommand && parts.length >= 2 && parts[1].equalsIgnoreCase("leave")) return;
+            e.setCancelled(true);
+            plugin.send(p, "spectator-command-blocked");
+            return;
+        }
+
+        List<String> alwaysBlocked = plugin.getConfig().contains("match-commands.always-blocked")
+                ? plugin.getConfig().getStringList("match-commands.always-blocked")
+                : List.of("scale", "pscale", "playerscale", "size", "attribute");
+        for (String blocked : alwaysBlocked) {
+            if (blocked.equalsIgnoreCase(label)) {
+                e.setCancelled(true);
+                plugin.send(p, "scale-command-blocked");
+                return;
+            }
+        }
+        if (!plugin.getConfig().getBoolean("match-commands.restrict", true)) return;
+        if (plugin.getAccessManager().hasAccess(p)) return;
         for (String allowed : plugin.getConfig().getStringList("match-commands.allowed")) {
             if (allowed.equalsIgnoreCase(label)) return;
         }
         e.setCancelled(true);
         plugin.send(p, "match-command-blocked");
+    }
+
+    /**
+     * Участникам (сбор и матч) нельзя садиться ни на что (GSit, лодки, лошади) и друг на друга:
+     * сидящего не задевала граница. Также нельзя садиться внутри арены во время игры.
+     */
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onMount(EntityMountEvent e) {
+        var gm = plugin.getGameManager();
+        boolean blocked = gm.isRegisteredParticipant(e.getEntity().getUniqueId())
+                || gm.isRestrictedSpectator(e.getEntity().getUniqueId())
+                || gm.isRegisteredParticipant(e.getMount().getUniqueId());
+        if (!blocked && e.getEntity() instanceof Player rider) {
+            for (Arena arena : plugin.getArenaManager().all()) {
+                if (arena.state() != ArenaState.WAITING && arena.insideOuter(rider.getLocation())) { blocked = true; break; }
+            }
+        }
+        if (!blocked) return;
+        e.setCancelled(true);
+        if (e.getEntity() instanceof Player rider) plugin.send(rider, "mount-blocked");
     }
 
     @EventHandler
@@ -133,7 +186,20 @@ public final class HungerGamesListener implements Listener {
 
     @EventHandler
     public void onChat(AsyncPlayerChatEvent e) {
-        if (plugin.getInputManager().handle(e.getPlayer(), e.getMessage())) e.setCancelled(true);
+        if (plugin.getInputManager().handle(e.getPlayer(), e.getMessage())) { e.setCancelled(true); return; }
+        muteSpectator(e.getPlayer(), () -> e.setCancelled(true));
+    }
+
+    /** Современное событие чата Paper: на части серверов чат-плагины слушают только его. */
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onModernChat(AsyncChatEvent e) {
+        muteSpectator(e.getPlayer(), () -> e.setCancelled(true));
+    }
+
+    private void muteSpectator(Player p, Runnable cancel) {
+        if (!plugin.getGameManager().isRestrictedSpectator(p.getUniqueId())) return;
+        cancel.run();
+        plugin.send(p, "spectator-chat-muted");
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -146,13 +212,49 @@ public final class HungerGamesListener implements Listener {
 
         // Selection/spawn tools are handled before vanilla interaction and regardless of another plugin cancelling it.
         if (isSelectionWand(hand)) {
-            handleSelectionWandClick(e, p, hand);
+            handleSelectionWandClick(e, p, hand, false);
+            return;
+        }
+        if (isFinalWand(hand)) {
+            handleSelectionWandClick(e, p, hand, true);
             return;
         }
 
         if (e.getAction() != Action.LEFT_CLICK_BLOCK && e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
         Block block = e.getClickedBlock();
         if (block == null) return;
+
+        if (isFinalSpawnWand(hand)) {
+            Arena selected = plugin.getArenaManager().get(plugin.getSelectedArena(p.getUniqueId()));
+            e.setCancelled(true);
+            if (selected == null) return;
+            if (selected.worldUid() != null && !selected.worldUid().equals(block.getWorld().getUID())) { plugin.send(p, "final-wrong-world"); return; }
+            Location spot = block.getLocation().add(0.5, 1.0, 0.5);
+            if (e.getAction() == Action.LEFT_CLICK_BLOCK) {
+                spot.setYaw(p.getLocation().getYaw());
+                spot.setPitch(p.getLocation().getPitch());
+                if (!selected.insideOuter(spot, 1.0)) { plugin.send(p, "final-spawn-outside"); return; }
+                selected.addFinalSpawn(spot);
+                plugin.getArenaManager().save();
+                plugin.send(p, "final-spawn-added", "count", selected.finalSpawns().size());
+            } else {
+                List<Location> spots = selected.mutableFinalSpawns();
+                int nearest = -1;
+                double best = 2.25;
+                for (int i = 0; i < spots.size(); i++) {
+                    double d = spots.get(i).distanceSquared(spot);
+                    if (d <= best) { best = d; nearest = i; }
+                }
+                if (nearest >= 0) {
+                    spots.remove(nearest);
+                    plugin.getArenaManager().save();
+                    plugin.send(p, "final-spawn-removed-index", "index", nearest + 1);
+                } else {
+                    plugin.send(p, "final-spawn-remove-nearby");
+                }
+            }
+            return;
+        }
 
         if (isSpawnWand(hand)) {
             Arena selected = plugin.getArenaManager().get(plugin.getSelectedArena(p.getUniqueId()));
@@ -200,7 +302,7 @@ public final class HungerGamesListener implements Listener {
 
     }
 
-    private void handleSelectionWandClick(PlayerInteractEvent e, Player p, ItemStack hand) {
+    private void handleSelectionWandClick(PlayerInteractEvent e, Player p, ItemStack hand, boolean finalRegion) {
         Arena arena = plugin.getArenaManager().get(plugin.getSelectedArena(p.getUniqueId()));
         if (arena == null) {
             e.setCancelled(true);
@@ -218,11 +320,19 @@ public final class HungerGamesListener implements Listener {
             e.setCancelled(true);
             return;
         }
+        // Область финала должна быть в том же мире, что и арена.
+        if (finalRegion && arena.worldUid() != null && !arena.worldUid().equals(clicked.getWorld().getUID())) {
+            plugin.send(p, "final-wrong-world");
+            e.setCancelled(true);
+            return;
+        }
 
         boolean firstPoint = e.getAction() == Action.LEFT_CLICK_BLOCK || e.getAction() == Action.LEFT_CLICK_AIR;
         int point = firstPoint ? 1 : 2;
         boolean remove = p.isSneaking();
-        boolean alreadySet = point == 1 ? arena.pos1() != null : arena.pos2() != null;
+        boolean alreadySet = finalRegion
+                ? (point == 1 ? arena.finalPos1() != null : arena.finalPos2() != null)
+                : (point == 1 ? arena.pos1() != null : arena.pos2() != null);
         UUID worldUid = clicked.getWorld().getUID();
         int x = clicked.getX();
         int y = clicked.getY();
@@ -234,6 +344,7 @@ public final class HungerGamesListener implements Listener {
             PendingPointChange pending = pendingPointChanges.get(p.getUniqueId());
             boolean confirmed = pending != null
                     && pending.expiresAt() >= now
+                    && pending.finalRegion() == finalRegion
                     && pending.point() == point
                     && pending.remove() == remove
                     && pending.worldUid().equals(worldUid)
@@ -242,7 +353,7 @@ public final class HungerGamesListener implements Listener {
                     && pending.z() == z;
 
             if (!confirmed) {
-                pendingPointChanges.put(p.getUniqueId(), new PendingPointChange(point, remove, worldUid, x, y, z, now + 5000L));
+                pendingPointChanges.put(p.getUniqueId(), new PendingPointChange(finalRegion, point, remove, worldUid, x, y, z, now + 5000L));
                 plugin.send(p, remove ? "point-remove-confirm" : "point-change-confirm", "point", point);
                 e.setCancelled(true);
                 return;
@@ -253,26 +364,32 @@ public final class HungerGamesListener implements Listener {
             pendingPointChanges.remove(p.getUniqueId());
         }
 
+        String prefix = finalRegion ? "final-" : "";
         if (point == 1) {
             if (remove) {
-                arena.setPos1(null);
-                plugin.send(p, "point1-removed");
+                if (finalRegion) arena.setFinalPos1(null); else arena.setPos1(null);
+                plugin.send(p, prefix + "point1-removed");
             } else {
-                arena.setPos1(clicked.getLocation());
-                plugin.send(p, "point1-set", "x", x, "y", y, "z", z);
+                if (finalRegion) arena.setFinalPos1(clicked.getLocation()); else arena.setPos1(clicked.getLocation());
+                plugin.send(p, prefix + "point1-set", "x", x, "y", y, "z", z);
             }
         } else {
             if (remove) {
-                arena.setPos2(null);
-                plugin.send(p, "point2-removed");
+                if (finalRegion) arena.setFinalPos2(null); else arena.setPos2(null);
+                plugin.send(p, prefix + "point2-removed");
             } else {
-                arena.setPos2(clicked.getLocation());
-                plugin.send(p, "point2-set", "x", x, "y", y, "z", z);
+                if (finalRegion) arena.setFinalPos2(clicked.getLocation()); else arena.setPos2(clicked.getLocation());
+                plugin.send(p, prefix + "point2-set", "x", x, "y", y, "z", z);
             }
         }
-        arena.prepareShrink();
+        if (!finalRegion) arena.prepareShrink();
         plugin.getArenaManager().save();
         e.setCancelled(true);
+    }
+
+    private boolean isFinalWand(ItemStack stack) {
+        if (stack == null || stack.getType().isAir() || !stack.hasItemMeta()) return false;
+        return stack.getItemMeta().getPersistentDataContainer().has(finalWandKey, PersistentDataType.BYTE);
     }
 
     private boolean isSelectionWand(ItemStack stack) {
@@ -286,6 +403,11 @@ public final class HungerGamesListener implements Listener {
         if (configured == null || !configured.name().endsWith("_PICKAXE")) configured = Material.IRON_PICKAXE;
         String configuredName = HungerGamesPlugin.color(plugin.getConfig().getString("selection-wand.name", "&dКирка границ арены"));
         return stack.getType() == configured && configuredName.equals(meta.getDisplayName());
+    }
+
+    private boolean isFinalSpawnWand(ItemStack stack) {
+        if (stack == null || stack.getType().isAir() || !stack.hasItemMeta()) return false;
+        return stack.getItemMeta().getPersistentDataContainer().has(finalSpawnWandKey, PersistentDataType.BYTE);
     }
 
     private boolean isSpawnWand(ItemStack stack) {
@@ -393,6 +515,14 @@ public final class HungerGamesListener implements Listener {
             if (arena.state() == ArenaState.WAITING || arena.state() == ArenaState.FINISH || arena.state() == ArenaState.STOPPED) continue;
             boolean active = arena.activePlayers().contains(p.getUniqueId());
             boolean observer = plugin.getGameManager().isObserver(p.getUniqueId(), arena);
+            if (observer && plugin.getGameManager().isRestrictedSpectator(p.getUniqueId())) {
+                // Обычному наблюдателю доступен только переход к игрокам внутри арены через меню наблюдателя.
+                if (e.getCause() != PlayerTeleportEvent.TeleportCause.SPECTATE || !arena.insideOuter(destination)) {
+                    e.setCancelled(true);
+                    plugin.send(p, "spectator-teleport-blocked");
+                }
+                return;
+            }
             if (active || observer) {
                 if (!arena.insideOuter(destination)) {
                     e.setTo(arena.clampToOuter(destination));
@@ -462,9 +592,9 @@ public final class HungerGamesListener implements Listener {
         Arena arena = arenaFor(p);
         if (arena == null || !arena.activePlayers().contains(p.getUniqueId())) return;
 
-        e.setKeepInventory(true);
+        // Игровые вещи погибшего выпадают на арене; его вещи «из дома» вернутся из снимка после возрождения.
+        e.setKeepInventory(false);
         e.setKeepLevel(true);
-        e.getDrops().clear();
         e.setDroppedExp(0);
 
         EntityDamageEvent last = p.getLastDamageCause();

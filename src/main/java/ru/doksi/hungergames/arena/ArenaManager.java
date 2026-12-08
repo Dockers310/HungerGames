@@ -19,7 +19,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 
 public final class ArenaManager {
-    private static final String[] LOCATION_KEYS = {"point1", "point2", "lobby"};
+    private static final String[] LOCATION_KEYS = {"point1", "point2", "lobby", "final-point1", "final-point2"};
 
     private final HungerGamesPlugin plugin;
     private volatile Map<String, Arena> arenas = new ConcurrentHashMap<>();
@@ -71,15 +71,19 @@ public final class ArenaManager {
             arena.settings().borderChangeTransitionSeconds = sec.getLong("settings.border-change-transition-seconds", arena.settings().borderChangeTransitionSeconds);
             arena.settings().countdownSeconds = sec.getInt("settings.countdown-seconds", arena.settings().countdownSeconds);
             arena.settings().lobbyTeleportOnJoin = sec.getBoolean("settings.lobby-teleport-on-join", arena.settings().lobbyTeleportOnJoin);
+            arena.settings().finalBattleEnabled = sec.getBoolean("settings.final-battle-enabled", arena.settings().finalBattleEnabled);
+            arena.settings().finalBattlePlayers = Math.max(2, sec.getInt("settings.final-battle-players", arena.settings().finalBattlePlayers));
+            arena.settings().finalBattleCountdownSeconds = Math.max(0, sec.getInt("settings.final-battle-countdown-seconds", arena.settings().finalBattleCountdownSeconds));
+            for (String lootType : sec.getStringList("disabled-loot-types")) arena.setLootTypeEnabled(lootType, false);
+            long rollbackSince = sec.getLong("rollback-since", 0L);
+            if (rollbackSince > 0) arena.restoreRollback(rollbackSince, sec.getStringList("rollback-users"));
             arena.setCollecting(false);
             arena.setState(ArenaState.WAITING);
             arena.setContainersDirty(sec.getBoolean("containers-dirty", false));
             // Пометка означает, что сервер остановился во время матча. Состав того матча
             // недействителен: вещи игроков вернутся из папки restore, а запись начнётся заново.
-            boolean matchInterrupted = arena.containersDirty();
-            for (String rawUuid : matchInterrupted ? List.<String>of() : sec.getStringList("participants")) {
-                try { arena.participants().add(UUID.fromString(rawUuid)); } catch (IllegalArgumentException ignored) { }
-            }
+            // Список участников после перезапуска не восстанавливается: вещи записанных игроков уже лежат
+            // в restore/ (инвентарь очищается сразу при записи) и вернутся при их следующем входе.
             arena.mutableSpawns().clear();
             if (world != null) {
                 readLocations(arena, sec, world);
@@ -120,6 +124,7 @@ public final class ArenaManager {
                     if (location != null) config.createSection(base + "." + name, location.getValues(false));
                 }
                 config.set(base + ".spawns", raw.getMapList("spawns"));
+                config.set(base + ".final-spawns", raw.getMapList("final-spawns"));
             } else {
                 // Сотрудник заново разметил арену в другом мире: старая разметка больше не нужна.
                 unresolved.remove(key);
@@ -129,6 +134,11 @@ public final class ArenaManager {
                 List<Map<String, Object>> spawns = new ArrayList<>();
                 for (Location loc : arena.spawns()) spawns.add(locationMap(loc));
                 config.set(base + ".spawns", spawns);
+                saveLocation(config, base + ".final-point1", arena.finalPos1());
+                saveLocation(config, base + ".final-point2", arena.finalPos2());
+                List<Map<String, Object>> finalSpawns = new ArrayList<>();
+                for (Location loc : arena.finalSpawns()) finalSpawns.add(locationMap(loc));
+                config.set(base + ".final-spawns", finalSpawns);
             }
             // Save configured values, not effective spawn-based values, so switching
             // between manual and spawn-based capacity does not destroy the manual setup.
@@ -155,6 +165,14 @@ public final class ArenaManager {
             config.set(base + ".settings.countdown-seconds", arena.settings().countdownSeconds);
             config.set(base + ".settings.lobby-teleport-on-join", arena.settings().lobbyTeleportOnJoin);
             config.set(base + ".settings.max-players-by-spawns", arena.settings().maxPlayersBySpawns);
+            config.set(base + ".settings.final-battle-enabled", arena.settings().finalBattleEnabled);
+            config.set(base + ".settings.final-battle-players", arena.settings().finalBattlePlayers);
+            config.set(base + ".settings.final-battle-countdown-seconds", arena.settings().finalBattleCountdownSeconds);
+            if (arena.rollbackSince() > 0) {
+                config.set(base + ".rollback-since", arena.rollbackSince());
+                config.set(base + ".rollback-users", new ArrayList<>(arena.rollbackUsers()));
+            }
+            config.set(base + ".disabled-loot-types", new ArrayList<>(arena.disabledLootTypes()));
         }
         try { SafeFiles.saveYaml(config, file); } catch (IOException e) { plugin.getLogger().severe("Could not save arenas.yml: " + e.getMessage()); }
     }
@@ -226,7 +244,8 @@ public final class ArenaManager {
     }
 
     private boolean hasNoLocations(Arena arena) {
-        return arena.pos1() == null && arena.pos2() == null && arena.lobby() == null && arena.spawns().isEmpty();
+        return arena.pos1() == null && arena.pos2() == null && arena.lobby() == null && arena.spawns().isEmpty()
+                && arena.finalPos1() == null && arena.finalPos2() == null && arena.finalSpawns().isEmpty();
     }
 
     private void readLocations(Arena arena, ConfigurationSection sec, World world) {
@@ -236,8 +255,14 @@ public final class ArenaManager {
         if (p1 != null) arena.setPos1(p1);
         if (p2 != null) arena.setPos2(p2);
         if (lobby != null) arena.setLobby(lobby);
+        Location fp1 = readLocation(sec.getConfigurationSection("final-point1"), world);
+        Location fp2 = readLocation(sec.getConfigurationSection("final-point2"), world);
+        if (fp1 != null) arena.setFinalPos1(fp1);
+        if (fp2 != null) arena.setFinalPos2(fp2);
         List<Map<?, ?>> spawnMaps = sec.getMapList("spawns");
         for (Map<?, ?> map : spawnMaps) arena.mutableSpawns().add(readLocationMap(map, world));
+        arena.mutableFinalSpawns().clear();
+        for (Map<?, ?> map : sec.getMapList("final-spawns")) arena.mutableFinalSpawns().add(readLocationMap(map, world));
         arena.prepareShrink();
     }
 

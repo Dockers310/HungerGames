@@ -5,17 +5,20 @@ plugins {
 }
 
 group = "ru.doksi"
-version = "1.6.5"
+version = "1.7.0"
 
 description = "HungerGames for Paper 26.2 by Dok_Si"
 
 repositories {
     mavenCentral()
     maven("https://repo.papermc.io/repository/maven-public/")
+    maven("https://maven.maxhenkel.de/repository/public")
 }
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:26.2.build.+")
+    // Только для компиляции: на сервере API предоставляет сам simple-voice-chat.
+    compileOnly("de.maxhenkel.voicechat:voicechat-api:2.5.0")
 }
 
 java {

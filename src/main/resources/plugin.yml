@@ -5,6 +5,7 @@ author: Dok_Si
 description: HungerGames plugin for Paper and Folia with arenas, loot templates, collection mode, borders and GUI.
 api-version: '26.2'
 folia-supported: true
+softdepend: [voicechat, CoreProtect]
 commands:
   hg:
     description: HungerGames main command

@@ -1,6 +1,9 @@
 package ru.doksi.hungergames.chest;
 
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.Damageable;
+import org.bukkit.inventory.meta.ItemMeta;
+import ru.doksi.hungergames.HungerGamesPlugin;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -53,8 +56,23 @@ public final class ChestTemplate {
             ItemStack picked = source.get(ThreadLocalRandom.current().nextInt(source.size())).clone();
             int maxStack = Math.max(1, Math.min(picked.getMaxStackSize(), picked.getAmount()));
             picked.setAmount(ThreadLocalRandom.current().nextInt(1, maxStack + 1));
+            randomizeDurability(picked);
             result.add(picked);
         }
         return result;
+    }
+
+    /** Броня, инструменты и оружие выпадают с прочностью от 1% до 100% (отключается: loot.random-durability: false). */
+    private static void randomizeDurability(ItemStack item) {
+        HungerGamesPlugin plugin = HungerGamesPlugin.getInstance();
+        if (plugin != null && !plugin.getConfig().getBoolean("loot.random-durability", true)) return;
+        ItemMeta meta = item.getItemMeta();
+        if (!(meta instanceof Damageable damageable)) return;
+        int max = damageable.hasMaxDamage() ? damageable.getMaxDamage() : item.getType().getMaxDurability();
+        if (max <= 1) return;
+        int percent = ThreadLocalRandom.current().nextInt(1, 101);
+        int remaining = Math.max(1, (int) Math.round(max * percent / 100.0));
+        damageable.setDamage(Math.min(max - 1, max - remaining));
+        item.setItemMeta(meta);
     }
 }

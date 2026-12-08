@@ -17,6 +17,7 @@ import ru.doksi.hungergames.arena.ArenaState;
 import ru.doksi.hungergames.arena.BorderMode;
 import ru.doksi.hungergames.chest.ChestTemplate;
 import ru.doksi.hungergames.game.GameManager;
+import ru.doksi.hungergames.game.MatchHistoryManager;
 
 import java.util.*;
 
@@ -26,6 +27,8 @@ public final class GuiManager {
     private final Map<UUID, String> editorSessions = new java.util.concurrent.ConcurrentHashMap<>();
     // Двойное подтверждение изменения/удаления уже существующих граничных точек из GUI.
     private final Map<UUID, PendingGuiPointChange> pendingGuiPointChanges = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<UUID, PendingTemplateDelete> pendingTemplateDeletes = new java.util.concurrent.ConcurrentHashMap<>();
+    private record PendingTemplateDelete(String templateId, long expiresAt) { }
     private record PendingGuiPointChange(String arenaId, int point, boolean remove, long expiresAt) { }
 
     public GuiManager(HungerGamesPlugin plugin) { this.plugin = plugin; }
@@ -68,11 +71,12 @@ public final class GuiManager {
         put(inv, 16, item(Material.SPAWNER, "&eТочки появления", "&7Количество: &f" + a.spawns().size(), "&7ЛКМ — список и удаление", "&7ПКМ — получить маркер"));
         put(inv, 20, item(a.collecting() ? Material.GREEN_WOOL : Material.RED_WOOL, a.collecting() ? "&aСбор игроков ОТКРЫТ" : "&cСбор игроков ЗАКРЫТ", "&7Нажмите, чтобы переключить"));
         put(inv, 22, item(Material.PLAYER_HEAD, "&bУчастники", "&7Записано: &f" + a.participants().size()));
-        put(inv, 24, item(Material.CHEST, "&6Контейнеры с лутом", "&7Назначенных: &f" + plugin.getChestManager().chests(a).size()));
+        put(inv, 24, item(Material.CHEST, "&6Контейнеры с лутом", "&7Назначенных: &f" + plugin.getChestManager().chests(a).size(), "&7Типы лута арены и массовое назначение", "&eНажмите для настройки"));
         put(inv, 26, item(Material.GOLD_BLOCK, "&6Результаты матчей", "&7Места 1–3, убийства, выбывания", "&eНажмите для просмотра"));
         put(inv, 28, item(Material.ENDER_EYE, "&bНаблюдение", "&7Выбрать SPECTATOR или обычное", "&7Без регистрации как участника"));
         put(inv, 29, item(Material.CLOCK, "&eНастройки времени", "&7Защита, контейнеры, сужение"));
-        put(inv, 31, item(Material.LIME_DYE, "&aЗапустить", "&7Только при закрытом сборе"));
+        put(inv, 30, item(Material.DIAMOND_SWORD, "&cФинальная битва", "&7Когда остаётся 2 игрока — их переносит в область финала", "&7Область: " + (a.hasFinalRegion() ? "&aзадана" : "&cне задана") + " &7| Точки игроков: &f" + a.finalSpawns().size(), "&7Статус: " + (a.settings().finalBattleEnabled ? "&aвключена" : "&cвыключена"), "&eНажмите для настройки"));
+        put(inv, 31, item(Material.LIME_DYE, "&aЗапустить", "&7Только при закрытом сборе", "&7Нужно минимум &f" + a.startMinPlayers() + " &7участника"));
         put(inv, 33, item(Material.REDSTONE, "&cОстановить", "&7Остановить игру"));
         put(inv, 36, item(Material.BLAZE_ROD, "&eМаркер точки появления", "&7ЛКМ по блоку — поставить точку", "&7ПКМ рядом — убрать ближайшую"));
         put(inv, 38, item(Material.IRON_PICKAXE, "&dПолучить кирку границ арены", "&7ЛКМ по блоку: точка 1", "&7ПКМ по блоку: точка 2", "&eИзменение существующей точки требует двойного подтверждения"));
@@ -91,11 +95,15 @@ public final class GuiManager {
         Inventory inv = create("tools", null, null, 54, "&eСпециальные предметы");
         put(inv, 10, plugin.getSelectionWand());
         put(inv, 12, plugin.getSpawnWand());
+        put(inv, 14, plugin.getFinalSelectionWand());
+        put(inv, 22, plugin.getFinalSpawnWand());
         put(inv, 16, item(Material.CHEST, "&6Макеты лута",
                 "&7Открыть список всех шаблонов",
                 "&7Выбрать шаблон и получить маркер"));
         put(inv, 49, item(Material.BOOK, "&fЧто делает предмет?",
-                "&7Палочка выбора: точки 1/2 арены",
+                "&7Кирка границ: точки 1/2 арены",
+                "&7Кирка финала: область финальной битвы",
+                "&7Маркер финала: точки игроков финальной битвы",
                 "&7Маркер точки: добавление/удаление спавнов",
                 "&7Макеты лута: выбрать шаблон для маркера"));
         put(inv, 53, item(Material.BARRIER, "&cНазад"));
@@ -138,7 +146,7 @@ public final class GuiManager {
             put(inv, slot++, content.clone());
         }
         put(inv, 46, item(Material.CHEST, "&eРедактировать содержимое", "&7Открыть редактор содержимого шаблона"));
-        put(inv, 47, item(Material.BARRIER, "&cУдалить шаблон", "&7Удаляет этот макет лута", "&7Назначения этого шаблона у контейнеров будут сняты"));
+        put(inv, 45, item(Material.BARRIER, "&cУдалить шаблон", "&7Удаляет этот макет лута", "&7Назначения этого шаблона у контейнеров будут сняты", "&eНажмите дважды в течение 5 секунд"));
         put(inv, 48, item(Material.PAPER, "&6Получить маркер лута", "&7ЛКМ по контейнеру — назначить этот шаблон", "&7ПКМ по контейнеру — открыть его инвентарь"));
         put(inv, 50, item(Material.IRON_NUGGET, "&fМин. предметов: &e" + t.minItems(), "&7ЛКМ +1, ПКМ -1", "&eShift+ЛКМ +5, Shift+ПКМ -5"));
         put(inv, 51, item(Material.GOLD_NUGGET, "&fМакс. предметов: &e" + t.maxItems(), "&7ЛКМ +1, ПКМ -1", "&eShift+ЛКМ +5, Shift+ПКМ -5"));
@@ -160,27 +168,39 @@ public final class GuiManager {
         p.openInventory(inv);
     }
 
-    public void openParticipants(Player p, Arena a) {
-        Inventory inv = create("participants", a.id(), null, 54, "&bУчастники &8— &f" + a.id());
+    public void openParticipants(Player p, Arena a) { openParticipants(p, a, 0); }
+
+    public void openParticipants(Player p, Arena a, int page) {
+        List<UUID> ids = new ArrayList<>(a.participants());
+        int pages = pagesFor(ids.size(), 45);
+        page = Math.max(0, Math.min(page, pages - 1));
+        Inventory inv = create("participants", a.id(), String.valueOf(page), 54, "&bУчастники &8— &f" + a.id() + " &7(" + (page + 1) + "/" + pages + ")");
         int slot = 0;
-        for (UUID uuid : a.participants()) {
-            if (slot >= 45) break;
+        for (int i = page * 45; i < ids.size() && slot < 45; i++) {
+            UUID uuid = ids.get(i);
             OfflinePlayer op = Bukkit.getOfflinePlayer(uuid);
             put(inv, slot++, head(op, (op.getName() == null ? uuid.toString().substring(0,8) : op.getName()),
                     a.activePlayers().contains(uuid) ? "&aВ активном матче" : "&eВ списке участников",
                     "&cЛКМ — убрать из списка"));
         }
+        pageArrows(inv, page, pages);
         put(inv, 49, item(Material.PLAYER_HEAD, "&aДобавить участника", "&7Введите ник в чат"));
         put(inv, 51, item(Material.PAPER, "&eПравило регистрации", "&7Только сотрудники могут записывать игроков", "&7Обычный игрок не имеет административных команд"));
         put(inv, 53, item(Material.BARRIER, "&cНазад"));
         p.openInventory(inv);
     }
 
-    public void openAccess(Player p) {
-        Inventory inv = create("access", null, null, 54, "&bСотрудники &8— &dДоступ HungerGames");
-        int slot = 0;
+    public void openAccess(Player p) { openAccess(p, 0); }
+
+    public void openAccess(Player p, int page) {
         LinkedHashSet<UUID> ids = staffIds();
+        int pages = pagesFor(ids.size(), 45);
+        page = Math.max(0, Math.min(page, pages - 1));
+        Inventory inv = create("access", null, String.valueOf(page), 54, "&bСотрудники &8— &dДоступ HungerGames");
+        int slot = 0;
+        int skip = page * 45;
         for (UUID uuid : ids) {
+            if (skip > 0) { skip--; continue; }
             if (slot >= 45) break;
             OfflinePlayer op = Bukkit.getOfflinePlayer(uuid);
             boolean opFlag = op.isOp();
@@ -193,6 +213,7 @@ public final class GuiManager {
                     granted ? "&eЛКМ — убрать выданный доступ"
                             : byName ? "&7Убрать: access.creator-names в config.yml" : "&7OP управляется самим сервером"));
         }
+        pageArrows(inv, page, pages);
         put(inv, 49, item(Material.PLAYER_HEAD, "&aДобавить сотрудника",
                 "&7Любой сотрудник с доступом может",
                 "&7добавлять и удалять выданный доступ."));
@@ -200,8 +221,10 @@ public final class GuiManager {
         p.openInventory(inv);
     }
 
-    public void openResults(Player p, Arena a) {
-        Inventory inv = create("results", a.id(), null, 54, "&6Результаты — &f" + a.id());
+    public void openResults(Player p, Arena a) { openResults(p, a, 0); }
+
+    public void openResults(Player p, Arena a, int page) {
+        Inventory inv = create("results", a.id(), String.valueOf(page), 54, "&6Результаты — &f" + a.id());
         List<ru.doksi.hungergames.game.MatchHistoryManager.Result> results;
         boolean live = plugin.getGameManager().liveSession(a) != null;
         if (live) {
@@ -236,9 +259,11 @@ public final class GuiManager {
                         "&eНажмите для подробностей"));
             }
         }
+        int pages = pagesFor(results.size(), 18);
+        page = Math.max(0, Math.min(page, pages - 1));
         int slot = 27;
-        for (ru.doksi.hungergames.game.MatchHistoryManager.Result result : results) {
-            if (slot >= 45) break;
+        for (int index = page * 18; index < results.size() && slot < 45; index++) {
+            ru.doksi.hungergames.game.MatchHistoryManager.Result result = results.get(index);
             OfflinePlayer op = Bukkit.getOfflinePlayer(result.uuid());
             put(inv, slot++, head(op, placementColor(result.placement()) + result.name(),
                     "&7Место: &f" + result.placement(),
@@ -248,14 +273,24 @@ public final class GuiManager {
                     result.killer().isBlank() ? "" : "&7Убийца: &f" + result.killer(),
                     "&eНажмите — подробности"));
         }
+        pageArrows(inv, page, pages);
+        put(inv, 47, item(Material.BELL, "&aОбъявить итоги в чат", "&7Покажет ВСЕМ игрокам сервера список:", "&7ник — место", "&eНажмите, чтобы отправить"));
         put(inv, 49, item(Material.HOPPER, "&eТоп убийств", "&7Каждый игрок — отдельная голова", "&7Скин + ник + убийства", "&eНажмите для полного топа"));
         put(inv, 53, item(Material.BARRIER, "&cНазад"));
         p.openInventory(inv);
     }
 
-    private void resultsClick(Player p, String id, int slot) {
+    private void resultsClick(Player p, String id, String arg, int slot) {
         Arena arena = plugin.getArenaManager().get(id);
         if (arena == null) return;
+        int page = parsePage(arg);
+        if (slot == 48) { openResults(p, arena, page - 1); return; }
+        if (slot == 50) { openResults(p, arena, page + 1); return; }
+
+        if (slot == 47) {
+            broadcastResults(p, arena);
+            return;
+        }
 
         if (slot == 49) {
             openKillTop(p, arena);
@@ -281,7 +316,7 @@ public final class GuiManager {
         } else if (slot >= 27 && slot < 45) {
             results.sort(Comparator.comparingInt(ru.doksi.hungergames.game.MatchHistoryManager.Result::kills).reversed()
                     .thenComparingInt(ru.doksi.hungergames.game.MatchHistoryManager.Result::placement));
-            int index = slot - 27;
+            int index = page * 18 + (slot - 27);
             if (index >= 0 && index < results.size()) selected = results.get(index);
         }
 
@@ -306,8 +341,10 @@ public final class GuiManager {
                 .format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss"));
     }
 
-    public void openKillTop(Player p, Arena a) {
-        Inventory inv = create("kill-top", a.id(), null, 54, "&cТоп убийств &8— &f" + a.id());
+    public void openKillTop(Player p, Arena a) { openKillTop(p, a, 0); }
+
+    public void openKillTop(Player p, Arena a, int page) {
+        Inventory inv = create("kill-top", a.id(), String.valueOf(page), 54, "&cТоп убийств &8— &f" + a.id());
         List<ru.doksi.hungergames.game.MatchHistoryManager.Result> results;
         if (plugin.getGameManager().liveSession(a) != null) results = new ArrayList<>(plugin.getGameManager().liveKillLeaderboard(a));
         else {
@@ -316,23 +353,81 @@ public final class GuiManager {
             results.sort(Comparator.comparingInt(ru.doksi.hungergames.game.MatchHistoryManager.Result::kills).reversed()
                     .thenComparing(r -> r.name(), String.CASE_INSENSITIVE_ORDER));
         }
+        int pages = pagesFor(results.size(), 45);
+        page = Math.max(0, Math.min(page, pages - 1));
         int slot = 0;
-        for (var result : results) {
-            if (slot >= 45) break;
+        for (int index = page * 45; index < results.size() && slot < 45; index++) {
+            var result = results.get(index);
             OfflinePlayer op = Bukkit.getOfflinePlayer(result.uuid());
             put(inv, slot++, head(op, "&c" + result.name(),
                     "&7Убийств за матч: &c" + result.kills(),
                     result.placement() > 0 ? "&7Место: &f" + result.placement() : "&7Сейчас в игре"));
         }
         if (results.isEmpty()) put(inv, 22, item(Material.BARRIER, "&7Нет данных", "&7В этом матче ещё нет статистики"));
+        pageArrows(inv, page, pages);
+        put(inv, 49, item(Material.BELL, "&aОбъявить топ убийств в чат", "&7Покажет ВСЕМ игрокам сервера список:", "&7ник — убийства (место в игре)", "&eНажмите, чтобы отправить"));
         put(inv, 53, item(Material.BARRIER, "&cНазад"));
         p.openInventory(inv);
     }
 
-    private void killTopClick(Player p, String id, int s) {
+    private void killTopClick(Player p, String id, String arg, int s) {
         Arena a = plugin.getArenaManager().get(id);
         if (a == null) return;
+        int page = parsePage(arg);
+        if (s == 48) { openKillTop(p, a, page - 1); return; }
+        if (s == 50) { openKillTop(p, a, page + 1); return; }
+        if (s == 49) { broadcastKillTop(p, a); return; }
         if (s == 53) openResults(p,a);
+    }
+
+    private List<MatchHistoryManager.Result> currentResults(Arena a) {
+        if (plugin.getGameManager().liveSession(a) != null) return new ArrayList<>(plugin.getGameManager().liveResults(a));
+        MatchHistoryManager.MatchRecord latest = plugin.getMatchHistoryManager().latest(a.id());
+        return latest == null ? new ArrayList<>() : new ArrayList<>(latest.results());
+    }
+
+    /** Отправляет строки всем игрокам сервера (каждому — в его потоке) и в консоль. */
+    private void broadcastLines(List<String> lines) {
+        List<String> colored = lines.stream().map(HungerGamesPlugin::color).toList();
+        for (Player online : Bukkit.getOnlinePlayers()) {
+            online.getScheduler().run(plugin, ignored -> { for (String line : colored) online.sendMessage(line); }, null);
+        }
+        for (String line : colored) Bukkit.getConsoleSender().sendMessage(line);
+    }
+
+    /** «ник — место» для всех игроков сервера. */
+    private void broadcastResults(Player staff, Arena a) {
+        List<MatchHistoryManager.Result> list = currentResults(a);
+        if (list.isEmpty()) { plugin.send(staff, "results-empty"); return; }
+        list.sort(Comparator.comparingInt(MatchHistoryManager.Result::placement).thenComparing(r -> r.name(), String.CASE_INSENSITIVE_ORDER));
+        boolean live = plugin.getGameManager().liveSession(a) != null;
+        List<String> lines = new ArrayList<>();
+        lines.add("&6&l▬▬ Итоги матча — арена &f&l" + a.id() + (live ? " &7(игра идёт, только выбывшие)" : "") + " &6&l▬▬");
+        for (MatchHistoryManager.Result r : list) {
+            lines.add(placementColor(r.placement()) + "&l" + r.placement() + " место &8» &f" + r.name());
+        }
+        broadcastLines(lines);
+    }
+
+    /** «ник — место — убийства» для всех игроков сервера. */
+    private void broadcastKillTop(Player staff, Arena a) {
+        List<MatchHistoryManager.Result> list;
+        boolean live = plugin.getGameManager().liveSession(a) != null;
+        if (live) list = new ArrayList<>(plugin.getGameManager().liveKillLeaderboard(a));
+        else {
+            list = currentResults(a);
+            list.sort(Comparator.comparingInt(MatchHistoryManager.Result::kills).reversed()
+                    .thenComparingInt(MatchHistoryManager.Result::placement));
+        }
+        if (list.isEmpty()) { plugin.send(staff, "results-empty"); return; }
+        List<String> lines = new ArrayList<>();
+        lines.add("&c&l▬▬ Топ убийств — арена &f&l" + a.id() + (live ? " &7(игра идёт)" : "") + " &c&l▬▬");
+        int rank = 1;
+        for (MatchHistoryManager.Result r : list) {
+            String place = r.placement() > 0 ? String.valueOf(r.placement()) : "в игре";
+            lines.add("&e" + rank++ + ". &f" + r.name() + " &7— убийств: &c" + r.kills() + " &7(место в игре: &f" + place + "&7)");
+        }
+        broadcastLines(lines);
     }
 
     public void openTimeSettings(Player p, Arena a) {
@@ -381,23 +476,43 @@ public final class GuiManager {
         p.openInventory(inv);
     }
 
+    /** {команда, описание, пример}. Все команды — только на английском. */
+    private static final String[][] HELP = {
+            {"/hg join [arena]", "Записаться на игру (инвентарь сразу сохраняется и очищается)", "/hg join desert"},
+            {"/hg leave", "Выйти из сбора, матча или наблюдения", "/hg leave"},
+            {"/hg spec | spectator [arena]", "Наблюдать за идущей игрой (без чата, голоса и команд)", "/hg spec desert"},
+            {"/hg gui", "Главное меню", "/hg gui"},
+            {"/hg arena create <name>", "Создать арену", "/hg arena create desert"},
+            {"/hg arena select <name>", "Выбрать арену", "/hg arena select desert"},
+            {"/hg arena delete <name>", "Удалить арену", "/hg arena delete desert"},
+            {"/hg point1 | point2 [remove]", "Граничные точки арены", "/hg point1"},
+            {"/hg lobby", "Лобби / центр сужения", "/hg lobby"},
+            {"/hg spawn add | remove <n> | tool", "Точки появления", "/hg spawn add"},
+            {"/hg collect open | close", "Сбор игроков", "/hg collect open"},
+            {"/hg participant add|remove <nick>", "Список участников", "/hg participant add Steve"},
+            {"/hg start", "Запуск игры (от 2 участников)", "/hg start"},
+            {"/hg stop", "Остановка игры", "/hg stop"},
+            {"/hg observe", "Меню наблюдения сотрудника", "/hg observe"},
+            {"/hg results", "Результаты и топ убийств", "/hg results"},
+            {"/hg chest type <type>", "Назначить тип лута контейнеру перед вами", "/hg chest type rare"},
+            {"/hg chest assign", "Случайно назначить типы ВСЕМ контейнерам арены", "/hg chest assign"},
+            {"/hg chest remove", "Снять назначение с контейнера", "/hg chest remove"},
+            {"/hg final tool | marker", "Кирка границ и маркер точек финала", "/hg final marker"},
+            {"/hg final pos1 | pos2", "Граница финала по вашей позиции", "/hg final pos1"},
+            {"/hg final spawn | clearspawns", "Точки игроков финала", "/hg final spawn"},
+            {"/hg final on | off", "Включить / выключить финал", "/hg final on"},
+            {"/hg final players|countdown <n>", "Порог живых и отсчёт до финала", "/hg final countdown 15"},
+            {"/hg time <key> <sec>", "Времена: protection, chests, shrink, shrink-start, countdown", "/hg time protection 90"},
+            {"/hg border damage|soft|changing", "Режим границы", "/hg border soft"},
+            {"/hg access add|remove <nick>", "Доступ сотрудников", "/hg access add Steve"},
+            {"/hg reload", "Перезагрузить настройки", "/hg reload"}
+    };
+
     public void openHelp(Player p) {
         Inventory inv = create("help", null, null, 54, "&fСправочник команд");
-        String[][] entries = {
-                {"/hg присоединиться <арена>","Обычный игрок присоединяется к открытому сбору","/hg присоединиться desert"},
-                {"/hg выйти","Обычный игрок выходит из сбора или матча","/hg выйти"},
-                {"/hg gui","Открывает главное меню","/hg gui"},
-                {"/hg арена создать <имя>","Создаёт новую арену","/hg арена создать desert"},
-                {"/hg точка1","Сохраняет первую точку","/hg точка1"},{"/hg точка1 убрать","Удаляет первую точку","/hg точка1 убрать"},
-                {"/hg точка2","Сохраняет вторую точку","/hg точка2"},{"/hg точка2 убрать","Удаляет вторую точку","/hg точка2 убрать"},
-                {"/hg спавн добавить","Добавляет точку появления","/hg спавн добавить"},{"/hg спавн убрать <номер>","Удаляет точку появления","/hg спавн убрать 2"},{"/hg сбор открыть","Открывает сбор","/hg сбор открыть"},
-                {"/hg сбор закрыть","Закрывает сбор","/hg сбор закрыть"},{"/hg участник добавить <ник>","Добавляет игрока в матч","/hg участник добавить Steve"},
-                {"/hg участник убрать <ник>","Удаляет игрока из списка","/hg участник убрать Steve"},{"/hg старт","Запускает игру","/hg старт"},
-                {"/hg стоп","Останавливает игру","/hg стоп"},{"/hg наблюдать","Открывает режим наблюдения","/hg наблюдать"},
-                {"/hg результаты","Открывает места и убийства","/hg результаты"},{"/hg сундук тип <тип>","Назначает тип лута контейнеру","/hg сундук тип rare"},
-                {"/hg доступ добавить <ник>","Выдаёт доступ сотруднику","/hg доступ добавить Steve"}
-        };
-        for (int i=0;i<entries.length;i++) put(inv, i, item(Material.BOOK, "&e"+entries[i][0], "&7"+entries[i][1], "&fНажмите — показать пример в чат"));
+        for (int i = 0; i < HELP.length && i < 45; i++) {
+            put(inv, i, item(Material.BOOK, "&e" + HELP[i][0], "&7" + HELP[i][1], "&fНажмите — показать пример в чат"));
+        }
         put(inv, 53, item(Material.BARRIER, "&cНазад"));
         p.openInventory(inv);
     }
@@ -459,16 +574,19 @@ public final class GuiManager {
             case "arena" -> arenaClick(p, holder.arena, slot, e.isRightClick(), e.isShiftClick());
             case "templates" -> templatesClick(p, slot);
             case "template" -> templateClick(p, holder.arg, slot, e.isRightClick(), e.isShiftClick());
-            case "participants" -> participantClick(p, holder.arena, slot);
-            case "access" -> accessClick(p, slot);
+            case "participants" -> participantClick(p, holder.arena, holder.arg, slot);
+            case "access" -> accessClick(p, holder.arg, slot);
             case "time" -> timeClick(p, holder.arena, slot, e.isRightClick(), e.isShiftClick());
-            case "results" -> resultsClick(p, holder.arena, slot);
+            case "results" -> resultsClick(p, holder.arena, holder.arg, slot);
             case "observe" -> observeClick(p, holder.arena, slot);
             case "spawns" -> spawnListClick(p, holder.arena, slot);
-            case "kill-top" -> killTopClick(p, holder.arena, slot);
+            case "kill-top" -> killTopClick(p, holder.arena, holder.arg, slot);
             case "help" -> helpClick(p, slot);
             case "tools" -> toolsClick(p, slot);
             case "loot-markers" -> lootMarkersClick(p, holder.arg, slot);
+            case "arena-loot" -> arenaLootClick(p, holder.arena, slot, e.isShiftClick());
+            case "arena-loot-types" -> lootTypesClick(p, holder.arena, slot);
+            case "final" -> finalClick(p, holder.arena, slot, e.isRightClick(), e.isShiftClick());
         }
     }
 
@@ -577,11 +695,18 @@ public final class GuiManager {
             case 38 -> {p.getInventory().addItem(plugin.getSelectionWand());}
             case 20 -> {a.setCollecting(!a.collecting());plugin.getArenaManager().save();openArena(p,a);}
             case 22 -> openParticipants(p,a);
-            case 24 -> openChestTypes(p);
+            case 24 -> openArenaLoot(p,a);
             case 26 -> openResults(p,a);
+            case 30 -> openFinal(p,a);
             case 28 -> openObserveMenu(p,a);
             case 29 -> openTimeSettings(p,a);
-            case 31 -> { if(!a.collecting()&&a.participants().size()>=a.minPlayers()&& !a.spawns().isEmpty()) plugin.getGameManager().start(a); openArena(p,a); }
+            case 31 -> {
+                if (a.collecting()) plugin.send(p, "close-collect-first");
+                else if (a.participants().size() < a.startMinPlayers()) plugin.send(p, "minimum-not-reached", "min", a.startMinPlayers());
+                else if (a.spawns().isEmpty()) plugin.send(p, "no-spawns");
+                else if (!plugin.getGameManager().start(a)) plugin.send(p, "game-already-running");
+                openArena(p,a);
+            }
             case 33 -> {plugin.getGameManager().stop(a,true);openArena(p,a);}
             case 40 -> { if(!right && !shift){ plugin.getInputManager().request(p, text->{String[] v=text.trim().split("\\s+");try{if(v.length>=3){double x=Double.parseDouble(v[0]),y=Double.parseDouble(v[1]),z=Double.parseDouble(v[2]);a.setPos1(new org.bukkit.Location(p.getWorld(),x,y,z));plugin.getArenaManager().save();openArena(p,a);}}catch(Exception ex){plugin.send(p,"invalid-coordinate");}});} else { int delta = shift ? (right ? -5 : 5) : 1; a.setMinPlayers(Math.max(1, a.minPlayers()+delta)); a.setMaxPlayers(Math.max(a.minPlayers(), a.maxPlayers()+delta)); plugin.getArenaManager().save();openArena(p,a);} }
             case 41 -> { a.setMaxPlayersBySpawns(!a.maxPlayersBySpawns()); plugin.getArenaManager().save(); openArena(p,a); }
@@ -626,6 +751,8 @@ public final class GuiManager {
     private void toolsClick(Player p, int s) {
         if (s == 10) { p.getInventory().addItem(plugin.getSelectionWand()); plugin.send(p, "selection-wand-given"); return; }
         if (s == 12) { p.getInventory().addItem(plugin.getSpawnWand()); plugin.send(p, "spawn-wand-given"); return; }
+        if (s == 14) { p.getInventory().addItem(plugin.getFinalSelectionWand()); plugin.send(p, "final-wand-given"); return; }
+        if (s == 22) { p.getInventory().addItem(plugin.getFinalSpawnWand()); plugin.send(p, "final-spawn-wand-given"); return; }
         if (s == 16) { openLootMarkers(p, 0); return; }
         if (s == 53) openMain(p);
     }
@@ -712,7 +839,15 @@ public final class GuiManager {
         ChestTemplate t=plugin.getChestManager().template(type);if(t==null)return;
         switch(s){
             case 46 -> openTemplateEditor(p,t);
-            case 47 -> {
+            case 45 -> {
+                long now = System.currentTimeMillis();
+                PendingTemplateDelete pending = pendingTemplateDeletes.get(p.getUniqueId());
+                if (pending == null || pending.expiresAt() < now || !pending.templateId().equals(t.id())) {
+                    pendingTemplateDeletes.put(p.getUniqueId(), new PendingTemplateDelete(t.id(), now + 5000L));
+                    plugin.send(p, "template-delete-confirm", "type", t.displayName());
+                    return;
+                }
+                pendingTemplateDeletes.remove(p.getUniqueId());
                 if (!plugin.getChestManager().deleteTemplate(t.id())) {
                     plugin.send(p, t.id().equalsIgnoreCase("common") ? "template-common-protected" : "template-delete-failed", "type", t.displayName());
                     return;
@@ -727,29 +862,37 @@ public final class GuiManager {
             case 53->openChestTypes(p);
         }
     }
-    private void participantClick(Player p,String id,int s){
-        Arena a=plugin.getArenaManager().get(id); if(a==null)return;
-        if(s<45){int i=0;for(UUID u:new ArrayList<>(a.participants())){if(i++==s){
+    private void participantClick(Player p, String id, String arg, int s) {
+        Arena a = plugin.getArenaManager().get(id); if (a == null) return;
+        int page = parsePage(arg);
+        if (s == 48) { openParticipants(p, a, page - 1); return; }
+        if (s == 50) { openParticipants(p, a, page + 1); return; }
+        List<UUID> ids = new ArrayList<>(a.participants());
+        int index = page * 45 + s;
+        if (s >= 0 && s < 45 && index < ids.size()) {
+            UUID u = ids.get(index);
             GameManager.ParticipantChange result = plugin.getGameManager().removeParticipant(a, u);
-            if(result==GameManager.ParticipantChange.OK){plugin.send(p,"participant-removed","player",Bukkit.getOfflinePlayer(u).getName());openParticipants(p,a);}
-            else if(result==GameManager.ParticipantChange.LOCKED) plugin.send(p,"participants-locked");
-            return;
-        }}}
-        if(s==49){
-            if(a.state()!=ArenaState.WAITING){plugin.send(p,"participants-locked");return;}
-            plugin.getInputManager().request(p,text->{org.bukkit.OfflinePlayer target=Bukkit.getOfflinePlayer(text.trim());
-                String targetName = target.getName()==null?text.trim():target.getName();
-                switch (plugin.getGameManager().addParticipant(a, target.getUniqueId())) {
-                    case OK -> { plugin.send(p,"participant-added","player",targetName); openParticipants(p,a); }
-                    case LOCKED -> plugin.send(p,"participants-locked");
-                    case ALREADY -> plugin.send(p,"already-participant-target","player",text.trim());
-                    case IN_OTHER_ARENA -> plugin.send(p,"target-in-other-arena","player",targetName);
-                    case NO_SLOT -> plugin.send(p,"no-spawn-slots");
-                    default -> plugin.send(p,"join-full");
-                }});
+            if (result == GameManager.ParticipantChange.OK) { plugin.send(p, "participant-removed", "player", Bukkit.getOfflinePlayer(u).getName()); openParticipants(p, a, page); }
+            else if (result == GameManager.ParticipantChange.LOCKED) plugin.send(p, "participants-locked");
             return;
         }
-        if(s==53)openArena(p,a);
+        if (s == 49) {
+            if (a.state() != ArenaState.WAITING) { plugin.send(p, "participants-locked"); return; }
+            plugin.getInputManager().request(p, text -> {
+                org.bukkit.OfflinePlayer target = Bukkit.getOfflinePlayer(text.trim());
+                String targetName = target.getName() == null ? text.trim() : target.getName();
+                switch (plugin.getGameManager().addParticipant(a, target.getUniqueId())) {
+                    case OK -> { plugin.send(p, "participant-added", "player", targetName); openParticipants(p, a, page); }
+                    case LOCKED -> plugin.send(p, "participants-locked");
+                    case ALREADY -> plugin.send(p, "already-participant-target", "player", text.trim());
+                    case IN_OTHER_ARENA -> plugin.send(p, "target-in-other-arena", "player", targetName);
+                    case NO_SLOT -> plugin.send(p, "no-spawn-slots");
+                    default -> plugin.send(p, "join-full");
+                }
+            });
+            return;
+        }
+        if (s == 53) openArena(p, a);
     }
 
     public void openObserveMenu(Player p, Arena a) {
@@ -768,19 +911,23 @@ public final class GuiManager {
         else if(s==22){plugin.getGameManager().leaveObserver(p);}
         else if(s==26){openArena(p,a);}
     }
-    private void accessClick(Player p, int s) {
+    private void accessClick(Player p, String arg, int s) {
         LinkedHashSet<UUID> ids = staffIds();
+        int page = parsePage(arg);
+        if (s == 48) { openAccess(p, page - 1); return; }
+        if (s == 50) { openAccess(p, page + 1); return; }
         if (s < 45) {
             int i = 0;
+            int target = page * 45 + s;
             for (UUID u : ids) {
-                if (i++ != s) continue;
+                if (i++ != target) continue;
                 if (plugin.getAccessManager().granted().containsKey(u)) {
                     String name = plugin.getAccessManager().displayName(u);
                     if (!plugin.getAccessManager().remove(name)) plugin.send(p, "access-remove-failed", "player", name);
                     else if (plugin.getAccessManager().isCreatorName(name)) plugin.send(p, "access-by-name", "player", name);
                     else plugin.send(p, "access-removed", "player", name);
                 }
-                openAccess(p);
+                openAccess(p, page);
                 return;
             }
         }
@@ -788,7 +935,7 @@ public final class GuiManager {
             plugin.getInputManager().request(p, text -> {
                 if (!plugin.getAccessManager().add(text.trim())) plugin.send(p, "access-add-failed", "player", text.trim());
                 else plugin.send(p, "access-added", "player", text.trim());
-                openAccess(p);
+                openAccess(p, page);
             });
             return;
         }
@@ -847,32 +994,192 @@ public final class GuiManager {
     }
 
     private void helpClick(Player p,int s){
-        String[][] entries = {
-                {"/hg присоединиться <арена>","Обычный игрок присоединяется к открытому сбору","/hg присоединиться desert"},
-                {"/hg выйти","Обычный игрок выходит из сбора или матча","/hg выйти"},
-                {"/hg gui","Открывает главное меню","/hg gui"},
-                {"/hg арена создать <имя>","Создаёт новую арену","/hg арена создать desert"},
-                {"/hg точка1","Сохраняет первую точку","/hg точка1"},
-                {"/hg точка2","Сохраняет вторую точку","/hg точка2"},
-                {"/hg спавн добавить","Добавляет спавн","/hg спавн добавить"},
-                {"/hg сбор открыть","Открывает сбор","/hg сбор открыть"},
-                {"/hg сбор закрыть","Закрывает сбор","/hg сбор закрыть"},
-                {"/hg участник добавить <ник>","Добавляет игрока в матч","/hg участник добавить Steve"},
-                {"/hg участник убрать <ник>","Удаляет игрока из списка","/hg участник убрать Steve"},
-                {"/hg старт","Запускает игру","/hg старт"},
-                {"/hg стоп","Останавливает игру","/hg стоп"},
-                {"/hg наблюдать","Открывает режим наблюдения","/hg наблюдать"},
-                {"/hg граница <урон|мягкая>","Выбирает режим границы","/hg граница мягкая"},
-                {"/hg результаты","Открывает места и убийства","/hg результаты"},
-                {"/hg сундук тип <тип>","Назначает тип лута контейнеру","/hg сундук тип rare"},
-                {"/hg доступ добавить <ник>","Выдаёт доступ сотруднику","/hg доступ добавить Steve"}
-        };
-        if(s<entries.length){
-            p.sendMessage(HungerGamesPlugin.color("&dПример команды: &f"+entries[s][2]));
-        } else if(s==53) openMain(p);
+        if (s >= 0 && s < HELP.length && s < 45) {
+            p.sendMessage(HungerGamesPlugin.color("&dПример команды: &f" + HELP[s][2]));
+        } else if (s == 53) openMain(p);
+    }
+
+    // ---------- Лут арены ----------
+
+    public void openArenaLoot(Player p, Arena a) {
+        plugin.selectArena(p.getUniqueId(), a.id());
+        Inventory inv = create("arena-loot", a.id(), null, 27, "&6Лут арены &8— &f" + a.id());
+        int total = plugin.getChestManager().templates().size();
+        int enabled = plugin.getChestManager().enabledTemplates(a).size();
+        put(inv, 10, item(Material.ENDER_CHEST, "&aНазначить все контейнеры с лутом на арене",
+                "&7Находит все сундуки, бочки и шалкеры на арене",
+                "&7и случайно назначает каждому один из включённых типов.",
+                "&7Прежние назначения этих контейнеров заменяются.",
+                "&7Включено типов: &f" + enabled + "&7/&f" + total,
+                "&7Сейчас назначено контейнеров: &f" + plugin.getChestManager().chests(a).size(),
+                "&eНажмите, чтобы назначить"));
+        put(inv, 12, item(Material.WRITABLE_BOOK, "&eТипы лута на арене",
+                "&7Выберите, какие типы лута будут на этой арене",
+                "&7Включено: &f" + enabled + "&7/&f" + total,
+                "&eНажмите для выбора"));
+        put(inv, 14, item(Material.CHEST, "&6Шаблоны лута", "&7Создание и редактирование шаблонов", "&7Маркер для назначения вручную"));
+        put(inv, 16, item(Material.TNT, "&cСнять все назначения", "&7Контейнеры остаются на месте,", "&7с них снимается только тип лута", "&eShift+ЛКМ — подтвердить"));
+        put(inv, 22, item(Material.BARRIER, "&cНазад"));
+        p.openInventory(inv);
+    }
+
+    private void arenaLootClick(Player p, String id, int s, boolean shift) {
+        Arena a = plugin.getArenaManager().get(id);
+        if (a == null) return;
+        switch (s) {
+            case 10 -> startBulkAssign(p, a);
+            case 12 -> openLootTypes(p, a);
+            case 14 -> openChestTypes(p);
+            case 16 -> {
+                if (!shift) { plugin.send(p, "loot-clear-confirm"); return; }
+                plugin.send(p, "loot-cleared", "count", plugin.getChestManager().clearAssignments(a));
+                openArenaLoot(p, a);
+            }
+            case 22 -> openArena(p, a);
+        }
+    }
+
+    /** Случайное назначение лута всем контейнерам арены. Выполняется асинхронно по чанкам. */
+    public void startBulkAssign(Player p, Arena a) {
+        if (a.state() != ArenaState.WAITING) { plugin.send(p, "loot-assign-busy"); return; }
+        if (a.pos1() == null || a.pos2() == null) { plugin.send(p, "loot-assign-no-bounds"); return; }
+        if (plugin.getChestManager().enabledTemplates(a).isEmpty()) { plugin.send(p, "loot-assign-no-types"); return; }
+        plugin.send(p, "loot-assign-started");
+        plugin.getChestManager().assignAllRandom(a, result -> p.getScheduler().run(plugin, ignored -> {
+            if (!p.isOnline()) return;
+            if (result == null) { plugin.send(p, "loot-assign-failed"); return; }
+            if (result.assigned() == 0) {
+                plugin.send(p, "loot-assign-none");
+            } else {
+                StringBuilder types = new StringBuilder();
+                for (Map.Entry<String, Integer> entry : result.perType().entrySet()) {
+                    if (types.length() > 0) types.append("&7, ");
+                    ChestTemplate t = plugin.getChestManager().template(entry.getKey());
+                    types.append("&f").append(t == null ? entry.getKey() : t.displayName()).append("&7: &f").append(entry.getValue());
+                }
+                plugin.send(p, "loot-assign-done", "count", result.assigned(), "types", types.toString());
+            }
+            if (p.getOpenInventory().getTopInventory().getHolder() instanceof GuiHolder holder && "arena-loot".equals(holder.screen)) openArenaLoot(p, a);
+        }, null));
+    }
+
+    public void openLootTypes(Player p, Arena a) {
+        Inventory inv = create("arena-loot-types", a.id(), null, 54, "&eТипы лута &8— &f" + a.id());
+        List<ChestTemplate> list = new ArrayList<>(plugin.getChestManager().templates());
+        for (int i = 0; i < list.size() && i < 45; i++) {
+            ChestTemplate t = list.get(i);
+            boolean on = a.isLootTypeEnabled(t.id());
+            ItemStack stack = item(t.icon(), (on ? "&a" : "&c") + t.displayName(),
+                    "&7ID: &f" + t.id(),
+                    "&7Предметов в шаблоне: &f" + t.items().size(),
+                    on ? "&aВключён на этой арене" : "&cОтключён на этой арене",
+                    "&eНажмите, чтобы переключить");
+            if (on) {
+                ItemMeta meta = stack.getItemMeta();
+                if (meta != null) { meta.setEnchantmentGlintOverride(true); stack.setItemMeta(meta); }
+            }
+            put(inv, i, stack);
+        }
+        put(inv, 45, item(Material.LIME_DYE, "&aВключить все типы"));
+        put(inv, 46, item(Material.GRAY_DYE, "&7Выключить все типы"));
+        put(inv, 49, item(Material.PAPER, "&fКак это работает", "&7Назначение «все контейнеры» выбирает типы", "&7только из включённых на этой арене.", "&7Свечение = тип включён."));
+        put(inv, 53, item(Material.BARRIER, "&cНазад"));
+        p.openInventory(inv);
+    }
+
+    private void lootTypesClick(Player p, String id, int s) {
+        Arena a = plugin.getArenaManager().get(id);
+        if (a == null) return;
+        List<ChestTemplate> list = new ArrayList<>(plugin.getChestManager().templates());
+        if (s >= 0 && s < 45 && s < list.size()) {
+            ChestTemplate t = list.get(s);
+            a.setLootTypeEnabled(t.id(), !a.isLootTypeEnabled(t.id()));
+            plugin.getArenaManager().save();
+            openLootTypes(p, a);
+            return;
+        }
+        if (s == 45 || s == 46) {
+            for (ChestTemplate t : list) a.setLootTypeEnabled(t.id(), s == 45);
+            plugin.getArenaManager().save();
+            openLootTypes(p, a);
+            return;
+        }
+        if (s == 53) openArenaLoot(p, a);
+    }
+
+    // ---------- Финальная битва ----------
+
+    public void openFinal(Player p, Arena a) {
+        plugin.selectArena(p.getUniqueId(), a.id());
+        Inventory inv = create("final", a.id(), null, 27, "&cФинальная битва &8— &f" + a.id());
+        put(inv, 10, item(Material.TARGET, "&dГраница финала: точка 1", locLine(a.finalPos1()), "&7ЛКМ — установить здесь", "&cПКМ — убрать точку"));
+        put(inv, 12, item(Material.ENDER_EYE, "&dГраница финала: точка 2", locLine(a.finalPos2()), "&7ЛКМ — установить здесь", "&cПКМ — убрать точку"));
+        put(inv, 14, item(Material.GOLDEN_PICKAXE, "&6Получить кирку границ финала", "&7ЛКМ по блоку: точка 1", "&7ПКМ по блоку: точка 2", "&eИзменение существующей точки требует подтверждения"));
+        put(inv, 16, item(Material.END_ROD, "&eТочки игроков финала", "&7Задано: &f" + a.finalSpawns().size() + " &7(нужно 2)",
+                "&7ЛКМ — добавить на вашей позиции", "&7ПКМ — убрать последнюю", "&eShift+ПКМ — убрать все"));
+        put(inv, 17, item(Material.AMETHYST_SHARD, "&dМаркер точек финала", "&7ЛКМ по блоку — добавить точку игрока", "&7ПКМ рядом с точкой — убрать ближайшую", "&eНажмите, чтобы получить"));
+        put(inv, 20, item(a.settings().finalBattleEnabled ? Material.LIME_WOOL : Material.RED_WOOL,
+                a.settings().finalBattleEnabled ? "&aФинальная битва ВКЛЮЧЕНА" : "&cФинальная битва ВЫКЛЮЧЕНА", "&7Нажмите, чтобы переключить"));
+        put(inv, 18, valueButton(Material.CLOCK, "&eОтсчёт до финала", a.settings().finalBattleCountdownSeconds, "сек", 1));
+        put(inv, 24, valueButton(Material.PLAYER_HEAD, "&bФинал начинается при живых", a.settings().finalBattlePlayers, "игр. и меньше", 1));
+        put(inv, 22, item(Material.BOOK, "&fКак работает",
+                "&7Когда живых остаётся не больше порога — идёт отсчёт,",
+                "&7затем игроков переносит на точки финала.",
+                "&7Граница финала не сужается, внутри неё урона нет.",
+                "&7Вне области действует выбранный режим границы.",
+                "&7Область и точки должны быть внутри арены."));
+        put(inv, 26, item(Material.BARRIER, "&cНазад"));
+        p.openInventory(inv);
+    }
+
+    private void finalClick(Player p, String id, int s, boolean right, boolean shift) {
+        Arena a = plugin.getArenaManager().get(id);
+        if (a == null) return;
+        switch (s) {
+            case 10, 12 -> {
+                if (!right && !p.getWorld().getUID().equals(a.worldUid())) { plugin.send(p, "final-wrong-world"); return; }
+                org.bukkit.Location here = right ? null : p.getLocation();
+                if (s == 10) a.setFinalPos1(here); else a.setFinalPos2(here);
+                plugin.getArenaManager().save();
+                openFinal(p, a);
+            }
+            case 14 -> { p.getInventory().addItem(plugin.getFinalSelectionWand()); plugin.send(p, "final-wand-given"); }
+            case 16 -> {
+                if (right) {
+                    if (shift) a.clearFinalSpawns(); else a.removeLastFinalSpawn();
+                } else {
+                    if (!p.getWorld().getUID().equals(a.worldUid()) || !a.insideOuter(p.getLocation(), 1.0)) { plugin.send(p, "final-spawn-outside"); return; }
+                    a.addFinalSpawn(p.getLocation());
+                }
+                plugin.getArenaManager().save();
+                openFinal(p, a);
+            }
+            case 17 -> { p.getInventory().addItem(plugin.getFinalSpawnWand()); plugin.send(p, "final-spawn-wand-given"); }
+            case 20 -> { a.settings().finalBattleEnabled = !a.settings().finalBattleEnabled; plugin.getArenaManager().save(); openFinal(p, a); }
+            case 18 -> {
+                int delta = shift ? 5 : 1;
+                a.settings().finalBattleCountdownSeconds = Math.max(0, a.settings().finalBattleCountdownSeconds + (right ? -delta : delta));
+                plugin.getArenaManager().save();
+                openFinal(p, a);
+            }
+            case 24 -> {
+                int delta = shift ? 5 : 1;
+                a.settings().finalBattlePlayers = Math.max(2, a.settings().finalBattlePlayers + (right ? -delta : delta));
+                plugin.getArenaManager().save();
+                openFinal(p, a);
+            }
+            case 26 -> openArena(p, a);
+        }
     }
 
     private Inventory create(String screen,String arena,String arg,int size,String title){GuiHolder holder=new GuiHolder(screen,arena,arg);Inventory inv=Bukkit.createInventory(holder,size,HungerGamesPlugin.color(title));holder.bind(inv);return inv;}
+    private int parsePage(String arg) { try { return Integer.parseInt(arg); } catch (RuntimeException e) { return 0; } }
+    private int pagesFor(int size, int perPage) { return Math.max(1, (size + perPage - 1) / perPage); }
+    /** Стрелки листания: слот 48 — назад, слот 50 — вперёд. */
+    private void pageArrows(Inventory inv, int page, int pages) {
+        if (page > 0) put(inv, 48, item(Material.ARROW, "&eПредыдущая страница", "&7Страница " + page + "/" + pages));
+        if (page + 1 < pages) put(inv, 50, item(Material.ARROW, "&aСледующая страница", "&7Страница " + (page + 2) + "/" + pages));
+    }
     private void put(Inventory inv,int slot,ItemStack item){inv.setItem(slot,item);}
     private ItemStack item(Material mat,String name,String... lore){ItemStack s=new ItemStack(mat);ItemMeta m=s.getItemMeta();if(m!=null){m.setDisplayName(HungerGamesPlugin.color(name));m.setLore(Arrays.stream(lore).map(HungerGamesPlugin::color).toList());s.setItemMeta(m);}return s;}
     private ItemStack head(OfflinePlayer player,String name,String... lore){ItemStack s=item(Material.PLAYER_HEAD,"&f"+name,lore);SkullMeta m=(SkullMeta)s.getItemMeta();m.setOwningPlayer(player);s.setItemMeta(m);return s;}

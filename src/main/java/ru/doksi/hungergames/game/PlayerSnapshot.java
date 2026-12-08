@@ -4,6 +4,8 @@ import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.World;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
@@ -39,6 +41,7 @@ public final class PlayerSnapshot {
     private final float fallDistance;
     private final boolean allowFlight;
     private final boolean flying;
+    private final double scale;
     private final List<PotionEffect> potionEffects;
 
     private PlayerSnapshot(Player player, Location returnLocation) {
@@ -68,6 +71,7 @@ public final class PlayerSnapshot {
         fallDistance = player.getFallDistance();
         allowFlight = player.getAllowFlight();
         flying = player.isFlying();
+        scale = currentScale(player);
         potionEffects = new ArrayList<>();
         for (PotionEffect effect : player.getActivePotionEffects()) potionEffects.add(effect);
     }
@@ -100,6 +104,7 @@ public final class PlayerSnapshot {
         fallDistance = (float) yaml.getDouble("fall-distance");
         allowFlight = yaml.getBoolean("allow-flight");
         flying = yaml.getBoolean("flying");
+        scale = yaml.getDouble("scale", 1.0);
         potionEffects = new ArrayList<>();
         List<?> effects = yaml.getList("effects");
         if (effects != null) {
@@ -155,6 +160,7 @@ public final class PlayerSnapshot {
             player.setFlying(allowFlight && flying);
             player.clearActivePotionEffects();
             for (PotionEffect effect : potionEffects) player.addPotionEffect(effect);
+            setScale(player, scale);
         } catch (RuntimeException e) {
             Bukkit.getLogger().warning("[HungerGames] Не удалось полностью вернуть состояние игрока " + player.getName() + ": " + e);
         }
@@ -167,6 +173,10 @@ public final class PlayerSnapshot {
         player.setItemOnCursor(null);
         player.clearActivePotionEffects();
         player.setGameMode(GameMode.SURVIVAL);
+        // Опыт на время игры очищается; прежний возвращается из снимка.
+        player.setTotalExperience(0);
+        player.setLevel(0);
+        player.setExp(0.0f);
         player.setHealth(player.getMaxHealth());
         player.setFoodLevel(20);
         player.setSaturation(20.0f);
@@ -174,6 +184,10 @@ public final class PlayerSnapshot {
         player.setFireTicks(0);
         player.setRemainingAir(player.getMaximumAir());
         player.setFallDistance(0.0f);
+        player.setAllowFlight(false);
+        player.setFlying(false);
+        // Размер игрока на время игры всегда 1; прежний размер хранится в снимке и вернётся после игры.
+        setScale(player, 1.0);
     }
 
     /** Записывает снимок в YAML. Предметы сохраняются в формате Paper (байты в Base64). */
@@ -202,6 +216,7 @@ public final class PlayerSnapshot {
         yaml.set("fall-distance", (double) fallDistance);
         yaml.set("allow-flight", allowFlight);
         yaml.set("flying", flying);
+        yaml.set("scale", scale);
         yaml.set("effects", new ArrayList<>(potionEffects));
     }
 
@@ -236,5 +251,22 @@ public final class PlayerSnapshot {
 
     private static ItemStack cloneItem(ItemStack item) {
         return item == null ? null : item.clone();
+    }
+
+    /** Базовый размер игрока (атрибут scale), 1.0 если атрибута нет. */
+    public static double currentScale(Player player) {
+        try {
+            AttributeInstance instance = player.getAttribute(Attribute.SCALE);
+            return instance == null ? 1.0 : instance.getBaseValue();
+        } catch (RuntimeException e) {
+            return 1.0;
+        }
+    }
+
+    public static void setScale(Player player, double value) {
+        try {
+            AttributeInstance instance = player.getAttribute(Attribute.SCALE);
+            if (instance != null && Math.abs(instance.getBaseValue() - value) > 1.0e-6) instance.setBaseValue(value);
+        } catch (RuntimeException ignored) { }
     }
 }
